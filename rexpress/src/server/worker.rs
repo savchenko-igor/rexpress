@@ -14,7 +14,8 @@ use mio::{Events, Interest, Poll, Token, net::TcpListener};
 use super::{
     BUSY_RESPONSE, FIRST_CONNECTION_TOKEN, Flow, LISTENER, MAX_BODY_SIZE, MAX_READ_BUFFER, MAX_WEBSOCKET_BACKLOG,
     SERVER_NAME, SESSION_CLEANUP_INTERVAL, Shared, WAKER, WEBSOCKET_PING_INTERVAL,
-    connection::{Connection, Flush, Permit, Source},
+    connection::{Connection, Flush, Permit, ReplyTo, Source},
+    pool::{Done, HandlerPool, Job},
     signal,
 };
 use crate::{
@@ -33,10 +34,17 @@ pub(super) struct Worker {
     timers: BinaryHeap<Reverse<(Instant, Token)>>,
     shutdown_deadline: Option<Instant>,
     date_cache: RefCell<(u64, String)>,
+    pool: Option<Arc<HandlerPool>>,
 }
 
 impl Worker {
-    pub fn new(id: usize, shared: Arc<Shared>, poll: Poll, listener: TcpListener) -> Self {
+    pub fn new(
+        id: usize,
+        shared: Arc<Shared>,
+        poll: Poll,
+        listener: TcpListener,
+        pool: Option<Arc<HandlerPool>>,
+    ) -> Self {
         Self {
             id,
             shared,
@@ -47,6 +55,7 @@ impl Worker {
             timers: BinaryHeap::new(),
             shutdown_deadline: None,
             date_cache: RefCell::new((0, String::new())),
+            pool,
         }
     }
 
@@ -103,6 +112,7 @@ impl Worker {
                 }
             }
 
+            self.deliver_answers();
             self.deliver_broadcasts();
             self.run_timers();
 
@@ -182,8 +192,8 @@ impl Worker {
                         .register(&mut stream, token, Interest::READABLE | Interest::WRITABLE)
                         .is_ok()
                     {
-                        let mut conn = Connection::new(stream, permit);
-                        self.schedule(token, &mut conn);
+                        let mut conn = Connection::new(token, stream, permit);
+                        self.schedule(&mut conn);
                         self.connections.insert(token, conn);
                     }
                 }
@@ -201,12 +211,38 @@ impl Worker {
         let Some(mut conn) = self.connections.remove(&token) else {
             return;
         };
-        match self.drive(&mut conn) {
+        let flow = self.drive(&mut conn);
+        self.settle(conn, flow);
+    }
+
+    fn settle(&mut self, mut conn: Connection, flow: Flow) {
+        match flow {
             Flow::Keep => {
-                self.schedule(token, &mut conn);
-                self.connections.insert(token, conn);
+                self.schedule(&mut conn);
+                self.connections.insert(conn.token, conn);
             }
             Flow::Close => self.finish(conn),
+        }
+    }
+
+    fn deliver_answers(&mut self) {
+        let answers = match &self.pool {
+            Some(pool) => pool.take_done(self.id),
+            None => return,
+        };
+        for Done { token, response } in answers {
+            let Some(mut conn) = self.connections.remove(&token) else {
+                continue;
+            };
+            let Some(reply_to) = conn.in_flight.take() else {
+                self.connections.insert(token, conn);
+                continue;
+            };
+            let flow = match self.answer(&mut conn, response, reply_to) {
+                Some(flow) => flow,
+                None => self.drive(&mut conn),
+            };
+            self.settle(conn, flow);
         }
     }
 
@@ -317,6 +353,9 @@ impl Worker {
                     return conn.start_linger(self.shared.config.linger_timeout);
                 }
             }
+            if conn.in_flight.is_some() {
+                return Flow::Keep;
+            }
 
             match conn.parser.advance(&conn.read_buf, MAX_BODY_SIZE) {
                 Parse::Incomplete => {
@@ -352,24 +391,35 @@ impl Worker {
                         conn.close_after_write = true;
                     }
                     let head_only = request.method == "HEAD";
-                    let version = request.version;
+                    let reply_to = ReplyTo { keep_alive, head_only, version: request.version };
 
-                    let mut response = self.shared.dispatch(self.id, request);
-                    let upgrade = match response.upgrade.take() {
-                        Some(upgrade) if response.status == 101 && self.shutdown_deadline.is_none() => Some(upgrade),
-                        Some(_) if response.status == 101 => {
-                            response = Response::with_text(503, http::reason_phrase(503));
-                            None
-                        }
-                        _ => None,
-                    };
-                    self.queue_response(conn, response, keep_alive, head_only, version, upgrade.is_some());
-                    if let Some(upgrade) = upgrade {
-                        return self.open_websocket(conn, upgrade);
+                    if let Some(pool) = &self.pool {
+                        pool.submit(Job { worker: self.id, token: conn.token, request });
+                        conn.in_flight = Some(reply_to);
+                        return Flow::Keep;
+                    }
+                    let response = self.shared.dispatch(self.id, request);
+                    if let Some(flow) = self.answer(conn, response, reply_to) {
+                        return flow;
                     }
                 }
             }
         }
+    }
+
+    fn answer(&self, conn: &mut Connection, mut response: Response, reply_to: ReplyTo) -> Option<Flow> {
+        let keep_alive = reply_to.keep_alive && !conn.close_after_write && self.shutdown_deadline.is_none();
+        let upgrade = match response.upgrade.take() {
+            Some(upgrade) if response.status == 101 && self.shutdown_deadline.is_none() => Some(upgrade),
+            Some(_) if response.status == 101 => {
+                response = Response::with_text(503, http::reason_phrase(503));
+                None
+            }
+            _ => None,
+        };
+        let ReplyTo { head_only, version, .. } = reply_to;
+        self.queue_response(conn, response, keep_alive, head_only, version, upgrade.is_some());
+        upgrade.map(|upgrade| self.open_websocket(conn, upgrade))
     }
 
     fn read_available(conn: &mut Connection) -> Result<(), ()> {
@@ -393,10 +443,12 @@ impl Worker {
         }
     }
 
-    fn schedule(&mut self, token: Token, conn: &mut Connection) {
-        let deadline = conn.deadline(&self.shared.config);
+    fn schedule(&mut self, conn: &mut Connection) {
+        let Some(deadline) = conn.deadline(&self.shared.config) else {
+            return;
+        };
         if conn.timer_at.is_none_or(|at| deadline < at) {
-            self.timers.push(Reverse((deadline, token)));
+            self.timers.push(Reverse((deadline, conn.token)));
             conn.timer_at = Some(deadline);
         }
     }
@@ -417,23 +469,21 @@ impl Worker {
             }
             conn.timer_at = None;
 
-            let deadline = conn.deadline(&self.shared.config);
-            if deadline > now {
-                self.timers.push(Reverse((deadline, token)));
-                conn.timer_at = Some(deadline);
-                continue;
+            match conn.deadline(&self.shared.config) {
+                None => continue,
+                Some(deadline) if deadline > now => {
+                    self.timers.push(Reverse((deadline, token)));
+                    conn.timer_at = Some(deadline);
+                    continue;
+                }
+                Some(_) => {}
             }
 
             let Some(mut conn) = self.connections.remove(&token) else {
                 continue;
             };
-            match self.on_timeout(&mut conn) {
-                Flow::Keep => {
-                    self.schedule(token, &mut conn);
-                    self.connections.insert(token, conn);
-                }
-                Flow::Close => self.finish(conn),
-            }
+            let flow = self.on_timeout(&mut conn);
+            self.settle(conn, flow);
         }
     }
 

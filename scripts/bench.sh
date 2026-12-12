@@ -5,9 +5,10 @@ usage() {
   cat <<'EOF'
 Usage: scripts/bench.sh [options]
 
-Load test for examples/basic: builds it in release mode, starts the server,
-loads it with oha, stops the server, then prints every oha report and a
-summary table. With no options it prints this help.
+Load test for an example app, examples/basic unless -a names another: builds
+it in release mode, starts the server, loads it with oha, stops the server,
+then prints every oha report and a summary table. With no options it prints
+this help.
 
 Options:
   -s, --server-cpus LIST  CPUs for the server, passed to taskset -c as is:
@@ -25,7 +26,11 @@ Options:
                           accepts at most 1000 connections.              [100,250,500]
   -k, --no-keepalive N    connections for one extra run that opens a new
                           connection for every request; 0 = skip it.     [100]
-  -e, --endpoint PATH     path to request.                               [/api/status]
+  -a, --app NAME          the example to load: basic, or handler-threads,
+                          whose handlers wait 5 ms on a database.        [basic]
+  -e, --endpoint PATH     path to request.  [/api/status, or /users/1 for handler-threads]
+  -t, --handler-threads N for -a handler-threads: run handlers on N handler
+                          threads; 0 = on the workers' event loops.      [128]
   -h, --help              print this help
 
 Options also take the form --option=value. -n and -z exclude each other.
@@ -55,6 +60,12 @@ Examples:
 
   scripts/bench.sh -e /api/users -n 1m
       load another endpoint
+
+  scripts/bench.sh -a handler-threads -p 100 -k 0
+      handlers that wait 5 ms on a database, on 128 handler threads
+
+  scripts/bench.sh -a handler-threads -t 0 -p 100 -k 0
+      the same handlers on the workers' event loops, to compare
 EOF
 }
 
@@ -75,7 +86,9 @@ DURATION=
 RATE=
 CONNS="100 250 500"
 NO_KEEPALIVE_C=100
-ENDPOINT=/api/status
+APP=basic
+ENDPOINT=
+HANDLER_THREADS=
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -88,7 +101,9 @@ while [[ $# -gt 0 ]]; do
     -q | --rate) var=RATE ;;
     -p | --conns) var=CONNS ;;
     -k | --no-keepalive) var=NO_KEEPALIVE_C ;;
+    -a | --app) var=APP ;;
     -e | --endpoint) var=ENDPOINT ;;
+    -t | --handler-threads) var=HANDLER_THREADS ;;
     *) die "unknown option '$1' (see --help)" ;;
   esac
   [[ $# -ge 2 ]] || die "$1 needs a value (see --help)"
@@ -125,7 +140,19 @@ for c in "${CONN_LIST[@]}"; do
   is_count "$c" || die "--conns: '$c' is not a positive whole number"
 done
 [[ $NO_KEEPALIVE_C =~ ^[0-9]+$ ]] || die "--no-keepalive: expected a number (0 = skip), got '$NO_KEEPALIVE_C'"
+case $APP in
+  basic) PORT=7878 DEFAULT_ENDPOINT=/api/status ;;
+  handler-threads) PORT=7884 DEFAULT_ENDPOINT=/users/1 ;;
+  *) die "--app: expected basic or handler-threads, got '$APP'" ;;
+esac
+ENDPOINT=${ENDPOINT:-$DEFAULT_ENDPOINT}
 [[ $ENDPOINT == /* ]] || die "--endpoint must start with /, got '$ENDPOINT'"
+SERVER_ARGS=()
+if [[ -n $HANDLER_THREADS ]]; then
+  [[ $APP == handler-threads ]] || die "--handler-threads works with --app handler-threads"
+  [[ $HANDLER_THREADS =~ ^[0-9]+$ ]] || die "--handler-threads: expected a number (0 = on the event loops), got '$HANDLER_THREADS'"
+  SERVER_ARGS=(--handler-threads "$HANDLER_THREADS")
+fi
 
 LOAD_ARGS=()
 if [[ -n $REQUESTS ]]; then
@@ -146,9 +173,8 @@ fi
 cd "$(dirname "$0")/.."
 
 HOST=127.0.0.1
-PORT=7878
 URL="http://$HOST:$PORT$ENDPOINT"
-BIN=${CARGO_TARGET_DIR:-target}/release/basic
+BIN=${CARGO_TARGET_DIR:-target}/release/$APP
 
 OHA=$(command -v oha || true)
 if [[ -z $OHA && -x $HOME/.cargo/bin/oha ]]; then
@@ -168,8 +194,8 @@ if port_open; then
   die "something is already listening on $HOST:$PORT, stop it first"
 fi
 
-echo "==> building examples/basic (release)"
-cargo build --release --quiet -p basic
+echo "==> building examples/$APP (release)"
+cargo build --release --quiet -p "$APP"
 
 WORK=$(mktemp -d)
 SERVER_LOG=$WORK/server.log
@@ -185,9 +211,9 @@ stop_server() {
 trap 'stop_server; rm -rf "$WORK"' EXIT
 
 echo "==> starting server (CPUs: ${SERVER_CPUS:-all})"
-SERVER_CMD=("$BIN")
+SERVER_CMD=("$BIN" "${SERVER_ARGS[@]}")
 if [[ -n $SERVER_CPUS ]]; then
-  SERVER_CMD=(taskset -c "$SERVER_CPUS" "$BIN")
+  SERVER_CMD=(taskset -c "$SERVER_CPUS" "$BIN" "${SERVER_ARGS[@]}")
 fi
 "${SERVER_CMD[@]}" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
@@ -253,7 +279,7 @@ stop_server
 sed 's/^/    /' "$SERVER_LOG"
 
 echo
-echo "==> summary (server CPUs: ${SERVER_CPUS:-all}, oha CPUs: ${CLIENT_CPUS:-all}, $RUN_DESC)"
+echo "==> summary ($APP${SERVER_ARGS[*]:+ ${SERVER_ARGS[*]}}, server CPUs: ${SERVER_CPUS:-all}, oha CPUs: ${CLIENT_CPUS:-all}, $RUN_DESC)"
 printf "%-14s %6s %12s %15s %12s %12s %12s %9s\n" "mode" "conns" "req/s" "total time" "average" "p99" "slowest" "success"
 printf "%s\n" "${SUMMARY[@]}"
 if [[ -z $REQUESTS ]]; then

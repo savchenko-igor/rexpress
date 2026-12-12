@@ -5,6 +5,35 @@ on [mio](https://crates.io/crates/mio) and [tungstenite](https://crates.io/crate
 The HTTP parser, gzip, sessions, an HTTP client and a test client are part of the library, and
 JSON goes through [serde](https://serde.rs).
 
+## Contents
+
+**Start**
+- [Highlights](#highlights) and [Features](#features): what rexpress is and does
+- [Quick start](#quick-start): a server in a few lines
+- [Examples](#examples): seven apps to run and read
+- [Dependencies](#dependencies)
+
+**Writing an app**
+- [Routing](#routing): `server.get("/users/:id", ...)`, [route parameters](#route-parameters),
+  [shared state](#shared-state)
+- [Request](#request) and [Response](#response): what a handler reads and sends
+- [Middleware](#middleware): code that runs before handlers, such as a login check
+- [Errors](#errors): `?`, `HttpError` and `on_error`
+- [WebSocket](#websocket)
+- [JSON](#json): structs in and out through serde
+- [HTTP client](#http-client): requests to other services, [its errors](#errors-of-the-client)
+- [Static files](#static-files)
+- [Sessions](#sessions): [your own store](#custom-session-store), [locking](#locking)
+
+**Running it**
+- [Workers and shutdown](#workers-and-shutdown): one thread per core, Ctrl+C
+- [Handler threads](#handler-threads): handlers that wait on a database
+- [Timeouts and limits](#timeouts-and-limits)
+
+**Testing and measuring**
+- [Testing your app](#testing-your-app): requests without a port, like supertest
+- [Project layout](#project-layout), [Tests](#tests), [Benchmark](#benchmark)
+
 ## Highlights
 
 - **Node.js-style handlers.** A route is a closure that gets the request and the response,
@@ -28,6 +57,7 @@ JSON goes through [serde](https://serde.rs).
 | `res.status(201).json(todo)` | `res.status(201).json(&todo)`, where `Todo` derives `Serialize` |
 | `req.body` after `express.json()` | `let todo: NewTodo = req.json()?;`, see [JSON](#json) |
 | `await fetch(url)` | `client::get(url).send()?`, see [HTTP client](#http-client) |
+| `await db.query(sql)` in an `async` handler | a blocking query in the handler, after `server.set_handler_threads(128)`; see [Handler threads](#handler-threads) |
 | `res.sendFile(path)` | `res.send_file(path)` |
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
 | `app.use("/static", express.static("public"))` | `server.set_static_directory("public")` |
@@ -37,12 +67,14 @@ JSON goes through [serde](https://serde.rs).
 | supertest: `request(app).get("/").expect(200)` | `TestClient::new(app()).get("/").send().expect_status(200)`, see [Testing your app](#testing-your-app) |
 
 Handlers are synchronous: a handler fills in `res` and returns, and then rexpress sends the
-response.
+response. Handlers that wait on a database run on [handler threads](#handler-threads).
 
 ## Features
 
 - Multi-core mode: one worker thread per CPU core, each with its own event loop and
   `SO_REUSEPORT` socket
+- Handler threads for handlers that wait on a database or another service, while the workers go
+  on serving other connections
 - Keep-alive, pipelining, chunked bodies in both directions, streaming responses
 - Static files with `Content-Type`, `ETag` / `304`, single-range `Range` requests and gzip
 - Express-style routing: `server.get`, `server.post`, ..., `server.all` and `server.route`,
@@ -93,12 +125,14 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 | `auth-middleware` | http://127.0.0.1:7880 | Middleware that sends visitors who are not logged in to a login form, account page, name change over a JSON API, request logging, sessions in memory |
 | `http-proxy` | http://127.0.0.1:7882 | An HTTP gate: passes every request on to another server with the HTTP client and prints the exchange |
 | `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list with structs through serde, and tests of every status it answers |
+| `handler-threads` | http://127.0.0.1:7884 | A JSON API on a stand-in database that takes 5 ms a query: handlers wait for it on 128 [handler threads](#handler-threads), and `/health` answers at once |
 
 ```sh
 cargo run -p basic
 cargo run -p auth-middleware
 cargo run -p websocket-chat
 cargo run -p todo-api
+cargo run -p handler-threads
 cargo run -p http-proxy -- http://127.0.0.1:7878  # in front of basic; --verbose prints headers and bodies
 ```
 
@@ -230,7 +264,7 @@ server.get("/hits", move |_req, res| {
 | `req.json::<T>()`, `req.query_as::<T>()` | Body or query string read into a struct; see [JSON](#json) |
 | `req.session()`, `req.existing_session()` | Session of the request, loaded from the store on first use; see [Sessions](#sessions) |
 | `req.locals` | `HashMap<String, String>` for passing values from middleware to the handler |
-| `req.worker()` | Index of the worker thread that handles the request |
+| `req.worker()` | Index of the worker thread that took the connection, also when the handler runs on a [handler thread](#handler-threads) |
 
 ```rust
 server.post("/api/hello", |req, res| {
@@ -255,7 +289,7 @@ The handler gets `res`, a response with status `200` and no body, and fills it i
 | `res.text(body)`, `res.html(body)` | Send a string as `text/plain` or `text/html` |
 | `res.json(&value)`, `res.json_text(text)` | Send a struct or any other `Serialize` value as JSON, or ready JSON text; see [JSON](#json) |
 | `res.send_file(path)` | Sends the file at `path` with a `Content-Type` from its extension, `ETag`, `Last-Modified`, `Range` support and gzip; returns `io::Result<()>` |
-| `res.stream(chunks)` | Sends a body from an iterator of strings or byte vectors |
+| `res.stream(chunks)` | Sends a body from an iterator of strings or byte vectors; the iterator must be `Send` |
 | `res.redirect(location)` | Sends `303 See Other` with a `Location` header |
 
 `status`, `content_type`, `set_header`, `append_header` and `remove_header` return `res`, so
@@ -682,15 +716,15 @@ server.get("/users", move |_req, res| match api.get("http://127.0.0.1:7878/api/u
 | Nothing listens on the port, or the host name is unknown | `ErrorKind::Connect` | `GET http://127.0.0.1:7878/api/users: cannot connect to 127.0.0.1:7878: Connection refused (os error 111)` |
 | The server sent nothing for `read_timeout` | `ErrorKind::Timeout` | `GET http://127.0.0.1:7878/api/users: the server sent nothing for 30s` |
 | The request took longer than `timeout` | `ErrorKind::Timeout` | `GET http://127.0.0.1:7878/api/users: the request took longer than its timeout of 5s` |
-| The server closed the connection | `ErrorKind::Io` | `GET http://127.0.0.1:7878/api/users: the server closed the connection without an answer` |
+| The server closed the connection before it answered | `ErrorKind::Io` | `GET http://127.0.0.1:7878/api/users: the server closed the connection without an answer` |
 | `https://`, a malformed URL, a header with a line break | `ErrorKind::InvalidRequest` | `GET https://example.com/: https:// is not supported yet: the client speaks http:// only` |
-| The answer is not HTTP/1.1 | `ErrorKind::InvalidResponse` | `GET http://127.0.0.1:7878/api/users: the answer does not start with an HTTP/1.1 status line: "garbage"` |
+| The answer breaks off, or it is not HTTP | `ErrorKind::InvalidResponse` | `GET http://127.0.0.1:7878/api/users: the answer ends after 100 of the 945 bytes of its body` |
 | The body is over `max_body_size` | `ErrorKind::TooLarge` | `GET http://127.0.0.1:7878/api/users: the body is over the limit of 16777216 bytes` |
-| More redirects than `follow_redirects` allows | `ErrorKind::TooManyRedirects` | `GET http://127.0.0.1:7878/api/users: more than 5 redirects; the next one goes to /login` |
-| `res.json()` or `res.json_as::<T>()` on a body that does not fit | `ErrorKind::Json` | ``GET http://127.0.0.1:7878/api/users: the body does not fit the type (missing field `title` at line 1 column 2); body: {}`` |
+| More redirects than `follow_redirects` allows: here `/api/users` and `/login` send to each other, and the error names the last URL | `ErrorKind::TooManyRedirects` | `GET http://127.0.0.1:7878/login: more than 5 redirects; the next one goes to /api/users` |
+| `json()` or `json_as::<T>()` of the answer on a body that does not fit | `ErrorKind::Json` | ``GET http://127.0.0.1:7878/api/users: the body does not fit the type (missing field `title` at line 1 column 2); body: {}`` |
 
-`err.is_timeout()` is `err.kind() == ErrorKind::Timeout`. `res.json()` and `res.json_as()` return
-a `Result` too, so `?` and `match` work on them the same way.
+`err.is_timeout()` is `err.kind() == ErrorKind::Timeout`. `json()` and `json_as()` of the answer
+return a `Result` too, so `?` and `match` work on them the same way.
 
 ### How the client works
 
@@ -890,7 +924,8 @@ server.on_worker_start(|worker| eprintln!("worker {worker} is ready"));
   connections between them. `SO_REUSEPORT` is used on x86, x86_64, aarch64, arm and riscv64;
   on other architectures the server runs one worker.
 - Handlers run on their worker's event loop, like callbacks in Node.js: long blocking work in a
-  handler holds up the other connections of that worker.
+  handler holds up the other connections of that worker. [Handler threads](#handler-threads)
+  take handlers off the event loop.
 - `on_worker_start` runs in every worker thread before that worker starts accepting; worker 0
   is the thread that called `handle_incoming_connections`. The port is already open, so
   connections that arrive meanwhile wait until the hook returns. This is the place to create
@@ -898,6 +933,95 @@ server.on_worker_start(|worker| eprintln!("worker {worker} is ready"));
 - On Ctrl+C or SIGTERM the workers stop accepting connections and finish the responses in
   progress, waiting no longer than the shutdown timeout. A second Ctrl+C or SIGTERM ends the
   process at once with exit code 130.
+
+## Handler threads
+
+In Express, `await db.query(sql)` waits for the database while the process serves other
+requests. A rexpress handler is synchronous and by default runs on its worker's event loop, so a
+handler that waits 5 ms for a database holds up every other connection of that worker for those
+5 ms. `set_handler_threads` gives middleware and handlers threads of their own. From
+[examples/handler-threads](examples/handler-threads/src/lib.rs), whose stand-in database takes
+5 ms a query:
+
+```rust
+// main.rs: up to 128 handlers wait at once
+server.set_handler_threads(128);
+
+// lib.rs: `db` is a pool of database connections, as `r2d2::Pool` is
+server.get("/users/:id", move |req, res| {
+    let id: u32 = req.params["id"].parse().map_err(|_| HttpError::not_found("no such user"))?;
+    // Waits for a free connection and for the query. Only this handler's thread waits.
+    let user = db.get()?.find_user(id)?.ok_or_else(|| HttpError::not_found("no such user"))?;
+    res.json(&user);
+    Ok(())
+});
+```
+
+The worker reads the request and gives it to a free handler thread. The thread runs the
+middleware and the handler, and the worker sends the response. A blocking database driver with a
+connection pool, such as `postgres` with `r2d2`, works in a handler as it is, and so does the
+[HTTP client](#http-client).
+
+```
+worker:     reads A → gives A to a thread → reads B → gives B to a thread → sends the answer to A
+handler-3:  [A: waits 5 ms for the database ... res.json]
+handler-7:                    [B: waits for the database ...]
+```
+
+A handler's code reads straight down, as with `await` in Express, but its calls still block: a
+waiting handler holds its thread until the database answers. That thread is a handler thread, so
+the worker goes on. Unlike `await`, which holds no thread, each waiting request holds one, so at
+most as many requests wait at once as there are threads. A waiting thread uses no CPU and about
+10 KB of memory: the 128 threads of the example add 1.2 MB.
+
+Give as many threads as requests that may wait at the same time. When every thread waits, the
+next request waits in a queue for a free thread, a fast request too. Threads above the number of
+database connections do not make queries faster, but they keep the requests that need no
+database fast while the others wait for a connection.
+
+Measured on the example with 8 workers on 8 cores, a database of 32 connections, and 100
+connections with keep-alive. `/users/1` runs one 5 ms query, and `/health` needs no database:
+
+| Load | On the event loops | 64 handler threads | 128 handler threads |
+|---|---|---|---|
+| `/users/1` | 1,536 req/s | 6,307 req/s | 6,302 req/s |
+| `/health` at 1,000 req/s over 10 more connections, while the 100 load `/users/1` | p50 63 ms, p99 85 ms | p50 6.8 ms, p99 9.1 ms | p50 0.13 ms, p99 0.50 ms |
+| `/health` alone | 969,398 req/s | 464,939 req/s | 456,683 req/s |
+
+- On the event loops each of the 8 workers runs one handler at a time: 8 × 200 queries of 5 ms
+  a second, and `/health` waits behind them.
+- With handler threads the 32 database connections are the limit: 32 × 200 queries a second.
+  The other requests to `/users/1` wait for a connection in `db.get()`.
+- 64 threads are all taken by the 100 connections to `/users/1`, so `/health` waits in the queue
+  for a free thread. With 128 threads some are always free.
+- Passing a request to a thread and the response back costs about 9 µs of CPU. That halves the
+  requests per second of a handler that answers at once, and is nothing next to a database
+  query. An app whose handlers do not wait does not need handler threads.
+
+With handler threads:
+
+- `req.worker()` is still the index of the worker that took the connection.
+- A connection has one request at a handler at a time, so pipelined requests get their answers
+  in order.
+- A handler has no time limit: the [timeouts](#timeouts-and-limits) cover reading the request
+  and sending the answer. When the client leaves, the handler runs to its end and its answer is
+  dropped.
+- Requests that wait for a thread are at most one per connection, so `set_max_connections`
+  limits the queue too.
+- Graceful shutdown waits for the handlers that are running, up to the shutdown timeout.
+- WebSocket handlers stay on the event loop. The handshake goes through the middleware on a
+  handler thread.
+- `on_worker_start` does not run on handler threads: make a `thread_local` resource on its first
+  use in each thread, or share one resource through an `Arc`.
+- The iterator that `res.stream` gets must be `Send`, because a handler thread makes the body and
+  the worker sends it. This holds without handler threads too.
+- The [test client](#testing-your-app) runs handlers on the test's thread, with handler threads
+  or without.
+
+```sh
+./scripts/bench.sh -a handler-threads -p 100 -k 0        # /users/1 on 128 handler threads
+./scripts/bench.sh -a handler-threads -t 0 -p 100 -k 0   # the same on the event loops
+```
 
 ## Timeouts and limits
 
@@ -908,7 +1032,7 @@ server.on_worker_start(|worker| eprintln!("worker {worker} is ready"));
 | `set_request_timeout(secs)` | 30 | Time to receive the whole request including the body, counted from the first byte; then `408` |
 | `set_write_timeout(secs)` | 30 | Time the client may stall while reading a response; then the connection is closed |
 | `set_max_connections(n)` | 1000 | Connections above the limit, counted over all workers, get `503` at once |
-| `set_shutdown_timeout(secs)` | 10 | How long a graceful shutdown waits for responses in progress |
+| `set_shutdown_timeout(secs)` | 10 | How long a graceful shutdown waits for responses in progress, handlers on handler threads included |
 
 The request line and headers are limited to 8 KiB (`431`), and the body to 1 MiB with
 `Content-Length` or chunked encoding (`413`). Raw input buffered for one connection is limited
@@ -998,6 +1122,7 @@ fn login_me_logout() {
 - `HEAD` answers and `1xx`, `204` and `304` answers have no body, as on the network. The transport
   headers `Date`, `Server`, `Connection`, `Content-Length` and `Transfer-Encoding` are not there.
 - `on_worker_start` runs once, as worker 0, when the client is created.
+- `set_handler_threads` changes nothing here: the client runs handlers on the test's thread.
 - Not covered: a WebSocket conversation (only the answer to the handshake), timeouts and
   keep-alive.
 
@@ -1014,6 +1139,8 @@ The tests of the examples:
   with structs sent by `.json(&value)` and read by `json_as::<T>()`.
 - [examples/http-proxy/tests/proxy.rs](examples/http-proxy/tests/proxy.rs): requests through the
   proxy to a fake upstream on a `TcpListener`, which records what reaches it.
+- [examples/handler-threads/tests/api.rs](examples/handler-threads/tests/api.rs): the API on the
+  stand-in database, and a query that waits for a free connection.
 - [examples/react-ssr/tests/ssr.rs](examples/react-ssr/tests/ssr.rs): the page that React renders
   in V8, and the visit counter. On recent Intel and AMD CPUs, V8 runs only in the thread that set
   it up and in threads started from it afterwards. The test harness starts its threads earlier,
@@ -1023,6 +1150,9 @@ The tests of the examples:
 cookies, `HEAD`, the request limits, `Range`, streams and failure messages.
 [rexpress/tests/client.rs](rexpress/tests/client.rs) tests the HTTP client against a rexpress
 server on a real port and against fake servers.
+[rexpress/tests/handler_threads.rs](rexpress/tests/handler_threads.rs) and
+[rexpress/tests/shutdown.rs](rexpress/tests/shutdown.rs) test handler threads and graceful
+shutdown on a real port.
 
 ## Project layout
 
@@ -1034,6 +1164,7 @@ examples/auth-middleware/  middleware with a login form, sessions in memory
 examples/websocket-chat/   chat over WebSocket with a browser page
 examples/todo-api/         JSON API with structs through serde
 examples/http-proxy/       HTTP gate in front of another server, with the HTTP client
+examples/handler-threads/  handlers that wait on a slow database, on handler threads
 ```
 
 In each example `src/lib.rs` builds the app, `src/main.rs` starts it, and `tests/` tests it.
@@ -1061,6 +1192,8 @@ with [oha](https://github.com/hatoo/oha) and prints a summary table. It needs `o
 - `-s 0-7`: the server runs on CPUs 0 to 7, one worker per CPU.
 - `-c 8-13`: oha runs on CPUs 8 to 13, so it does not take CPU time from the server.
 - `-n 1000000`: one million requests in each run.
+- `-a handler-threads` loads the example of [Handler threads](#handler-threads) instead, and
+  `-t N` gives it `N` handler threads.
 
 My Intel Core Ultra 7 265T, a 35 W processor, handles this, with the server on its 8 performance
 cores and oha on 6 of its efficient cores:

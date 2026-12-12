@@ -11,16 +11,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mio::net::TcpStream;
+use mio::{Token, net::TcpStream};
 
 use super::{Config, Flow};
-use crate::{http::RequestParser, websocket::Socket};
+use crate::{
+    http::{RequestParser, Version},
+    websocket::Socket,
+};
 
 const LOW_WATER: usize = 64 * 1024;
 const FILE_CHUNK: usize = 64 * 1024;
 const MAX_IOVECS: usize = 8;
 
 pub(super) struct Connection {
+    pub token: Token,
     pub stream: TcpStream,
     pub read_buf: Vec<u8>,
     pub parser: RequestParser,
@@ -34,7 +38,15 @@ pub(super) struct Connection {
     pub last_write: Instant,
     pub timer_at: Option<Instant>,
     pub websocket: Option<Box<Socket>>,
+    pub in_flight: Option<ReplyTo>,
     _permit: Permit,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReplyTo {
+    pub keep_alive: bool,
+    pub head_only: bool,
+    pub version: Version,
 }
 
 pub(super) struct Permit(Arc<AtomicUsize>);
@@ -56,10 +68,11 @@ impl Drop for Permit {
 }
 
 impl Connection {
-    pub fn new(stream: TcpStream, permit: Permit) -> Self {
+    pub fn new(token: Token, stream: TcpStream, permit: Permit) -> Self {
         let now = Instant::now();
         Self {
             _permit: permit,
+            token,
             stream,
             read_buf: Vec::new(),
             parser: RequestParser::default(),
@@ -73,6 +86,7 @@ impl Connection {
             last_write: now,
             timer_at: None,
             websocket: None,
+            in_flight: None,
         }
     }
 
@@ -82,6 +96,7 @@ impl Connection {
             && self.read_buf.is_empty()
             && self.lingering.is_none()
             && self.websocket.is_none()
+            && self.in_flight.is_none()
     }
 
     pub fn reset_request(&mut self) {
@@ -90,21 +105,24 @@ impl Connection {
         self.request_started = None;
     }
 
-    pub fn deadline(&self, config: &Config) -> Instant {
+    pub fn deadline(&self, config: &Config) -> Option<Instant> {
         if let Some(deadline) = self.lingering {
-            return deadline;
+            return Some(deadline);
         }
         if let (Some(socket), true) = (&self.websocket, self.out.is_empty()) {
-            return socket.deadline();
+            return Some(socket.deadline());
         }
         if !self.out.is_empty() {
-            return self.last_write + config.write_timeout;
+            return Some(self.last_write + config.write_timeout);
+        }
+        if self.in_flight.is_some() {
+            return None;
         }
         if let Some(started) = self.request_started {
             let limit = if self.parser.in_head() { config.header_timeout } else { config.request_timeout };
-            return started + limit;
+            return Some(started + limit);
         }
-        self.idle_since + config.keep_alive_timeout
+        Some(self.idle_since + config.keep_alive_timeout)
     }
 
     pub fn start_linger(&mut self, timeout: Duration) -> Flow {

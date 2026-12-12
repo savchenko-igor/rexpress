@@ -12,7 +12,7 @@ pub(crate) enum Body {
     Empty,
     Bytes(Vec<u8>),
     File { file: File, offset: u64, len: u64 },
-    Stream(Box<dyn Iterator<Item = Vec<u8>>>),
+    Stream(Box<dyn Iterator<Item = Vec<u8>> + Send>),
 }
 
 pub struct Response {
@@ -210,7 +210,7 @@ impl Response {
     where
         I: IntoIterator,
         I::Item: Into<Vec<u8>> + 'static,
-        I::IntoIter: 'static,
+        I::IntoIter: Send + 'static,
     {
         self.content_type.get_or_insert_with(|| BINARY.to_owned());
         self.body = Body::Stream(Box::new(chunks.into_iter().map(Into::into)));

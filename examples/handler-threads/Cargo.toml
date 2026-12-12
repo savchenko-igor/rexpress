@@ -1,0 +1,10 @@
+[package]
+name = "handler-threads"
+description = "Example: handlers that wait on a slow database, on handler threads of their own"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }
+serde.workspace = true

@@ -52,7 +52,8 @@ pub fn app(store: impl SessionStore + 'static) -> HttpServer {
     server.get("/account", account_page);
 
     server.get("/api/status", |req, res| {
-        res.json(&Status { status: "ok", server: "rexpress", version: "0.1.0", worker: req.worker() });
+        let version = env!("CARGO_PKG_VERSION");
+        res.json(&Status { status: "ok", server: "rexpress", version, worker: req.worker() });
     });
 
     server.get("/api/users", |_req, res| res.json(&USERS));

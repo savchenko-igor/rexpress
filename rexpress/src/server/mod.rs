@@ -1,6 +1,7 @@
 mod connection;
 mod listener;
 mod negotiate;
+mod pool;
 mod router;
 mod routes;
 mod signal;
@@ -31,6 +32,7 @@ use crate::{
     session::{CookieUpdate, SESSION_COOKIE, SessionStore, Sessions},
     websocket::{self, Event, WebSocket},
 };
+use pool::HandlerPool;
 use routes::Routes;
 use worker::Worker;
 
@@ -123,6 +125,7 @@ impl Shared {
 pub struct HttpServer {
     addr: SocketAddr,
     workers: usize,
+    handler_threads: usize,
     config: Config,
     routes: Routes,
     websockets: HashMap<String, websocket::Handler>,
@@ -142,6 +145,7 @@ impl HttpServer {
         Self {
             addr,
             workers: 1,
+            handler_threads: 0,
             config: Config::default(),
             routes: Routes::default(),
             websockets: HashMap::new(),
@@ -159,6 +163,10 @@ impl HttpServer {
 
     pub fn set_workers(&mut self, workers: usize) {
         self.workers = workers.max(1);
+    }
+
+    pub fn set_handler_threads(&mut self, threads: usize) {
+        self.handler_threads = threads;
     }
 
     pub fn set_keep_alive_timeout(&mut self, secs: u64) {
@@ -304,11 +312,14 @@ impl HttpServer {
         }
 
         let addr = self.addr;
+        let threads = self.handler_threads;
         let shared = Arc::new(self.into_shared(wakers));
+        let pool = (threads > 0).then(|| HandlerPool::start(threads, Arc::clone(&shared)));
 
         eprintln!(
-            "listening on http://{addr} with {workers} worker(s){}",
-            if workers > 1 { " (SO_REUSEPORT)" } else { "" }
+            "listening on http://{addr} with {workers} worker(s){}{}",
+            if workers > 1 { " (SO_REUSEPORT)" } else { "" },
+            if threads > 0 { format!(" and {threads} handler thread(s)") } else { String::new() }
         );
         match &shared.static_dir {
             Some(dir) => eprintln!("static files: {} -> {STATIC_URL_PREFIX}", dir.display()),
@@ -320,20 +331,23 @@ impl HttpServer {
 
         let threads: Vec<_> = loops
             .map(|(id, (poll, listener))| {
-                let shared = Arc::clone(&shared);
+                let (shared, pool) = (Arc::clone(&shared), pool.clone());
                 thread::Builder::new()
                     .name(format!("worker-{id}"))
-                    .spawn(move || Worker::new(id, shared, poll, listener).run())
+                    .spawn(move || Worker::new(id, shared, poll, listener, pool).run())
                     .expect("cannot spawn worker thread")
             })
             .collect();
 
-        Worker::new(0, Arc::clone(&shared), main_poll, main_listener).run();
+        Worker::new(0, Arc::clone(&shared), main_poll, main_listener, pool.clone()).run();
 
         for thread in threads {
             if thread.join().is_err() {
                 eprintln!("a worker thread panicked");
             }
+        }
+        if let Some(pool) = pool {
+            pool.close();
         }
         eprintln!("all workers stopped, bye");
     }

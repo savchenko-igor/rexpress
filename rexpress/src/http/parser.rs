@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    mem,
-};
+use std::{collections::HashMap, mem};
 
 use super::{
     path,
@@ -185,9 +182,9 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
         v if is_http_version(v) => return Err(505),
         _ => return Err(400),
     };
-    let (path, query) = parse_target(method, target)?;
+    let (path, query, original_url) = parse_target(method, target)?;
 
-    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         if line.starts_with([' ', '\t']) {
             return Err(400);
@@ -201,33 +198,32 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
             return Err(400);
         }
 
-        match headers.entry(name.to_ascii_lowercase()) {
-            Entry::Vacant(entry) => {
-                entry.insert(value.to_owned());
-            }
-            Entry::Occupied(mut entry) => {
-                let separator = match entry.key().as_str() {
+        let name = name.to_ascii_lowercase();
+        match headers.iter_mut().find(|(n, _)| *n == name) {
+            None => headers.push((name, value.to_owned())),
+            Some((name, existing)) => {
+                let separator = match name.as_str() {
                     "host" => return Err(400),
                     "cookie" => "; ",
                     _ => ", ",
                 };
-                let existing = entry.get_mut();
                 existing.push_str(separator);
                 existing.push_str(value);
             }
         }
     }
+    let get = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, value)| value.as_str());
 
-    if version == Version::Http11 && !headers.contains_key("host") {
+    if version == Version::Http11 && get("host").is_none() {
         return Err(400);
     }
 
-    let content_length = match headers.get("content-length") {
+    let content_length = match get("content-length") {
         None => None,
         Some(value) => Some(parse_content_length(value)?),
     };
 
-    let framing = match (headers.get("transfer-encoding"), content_length) {
+    let framing = match (get("transfer-encoding"), content_length) {
         (Some(_), Some(_)) => return Err(400),
         (Some(encoding), None) => {
             if version == Version::Http10 {
@@ -249,7 +245,7 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
         (None, Some(len)) => Framing::Length(len),
     };
 
-    let expect_continue = match headers.get("expect") {
+    let expect_continue = match get("expect") {
         None => false,
         Some(value) if value.eq_ignore_ascii_case("100-continue") => {
             version == Version::Http11 && !matches!(framing, Framing::None)
@@ -261,6 +257,7 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
         method: method.to_owned(),
         path,
         query,
+        original_url,
         version,
         headers,
         body: Vec::new(),
@@ -275,12 +272,12 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
     Ok(Head { request, framing, expect_continue })
 }
 
-fn parse_target(method: &str, target: &str) -> Result<(String, String), u16> {
+fn parse_target(method: &str, target: &str) -> Result<(String, String, String), u16> {
     if target.is_empty() || target.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err(400);
     }
     if target == "*" {
-        return if method == "OPTIONS" { Ok(("*".to_owned(), String::new())) } else { Err(400) };
+        return if method == "OPTIONS" { Ok(("*".to_owned(), String::new(), "*".to_owned())) } else { Err(400) };
     }
 
     let origin_form = if target.starts_with('/') {
@@ -305,10 +302,11 @@ fn parse_target(method: &str, target: &str) -> Result<(String, String), u16> {
         .split_once('?')
         .unwrap_or((&origin_form, ""));
     let path = path::normalize(raw_path).ok_or(400_u16)?;
-    Ok((path, query.to_owned()))
+    let query = query.to_owned();
+    Ok((path, query, origin_form))
 }
 
-fn parse_content_length(value: &str) -> Result<usize, u16> {
+pub(crate) fn parse_content_length(value: &str) -> Result<usize, u16> {
     let mut result = None;
     for part in value.split(',') {
         let part = part.trim();
@@ -388,14 +386,14 @@ fn decode_chunks(
     }
 }
 
-fn parse_hex(digits: &[u8]) -> Option<usize> {
+pub(crate) fn parse_hex(digits: &[u8]) -> Option<usize> {
     if digits.is_empty() || digits.len() > 15 || !digits.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     usize::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
 }
 
-fn is_token(s: &str) -> bool {
+pub(crate) fn is_token(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().all(|b| {
             b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
@@ -415,7 +413,7 @@ fn leading_crlfs(buf: &[u8]) -> usize {
     n
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
@@ -545,8 +543,15 @@ mod tests {
         assert_eq!(req.cookie("b"), Some("2"));
         assert_eq!(req.header("accept"), Some("x, y"));
 
+        assert_eq!(req.original_url(), "/a/b?x=1");
+        let names: Vec<&str> = req.headers().map(|(name, _)| name).collect();
+        assert_eq!(names, ["host", "cookie", "accept"], "arrival order, repeats joined");
+
+        let (req, _) = complete(b"GET //a%20b//c?q=%41 HTTP/1.1\r\nHost: h\r\n\r\n");
+        assert_eq!((req.path.as_str(), req.original_url()), ("/a b/c", "//a%20b//c?q=%41"));
+
         let (req, _) = complete(b"OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n");
-        assert_eq!(req.path, "*");
+        assert_eq!((req.path.as_str(), req.original_url()), ("*", "*"));
 
         let (req, used) = complete(b"\r\n\r\nGET /z HTTP/1.1\r\nHost: h\r\n\r\n");
         assert_eq!((req.path.as_str(), used), ("/z", 32));

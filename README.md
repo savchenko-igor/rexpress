@@ -2,7 +2,8 @@
 
 A lightweight multithreaded HTTP/1.1 and WebSocket server for Rust in the Node.js style, built
 on [mio](https://crates.io/crates/mio) and [tungstenite](https://crates.io/crates/tungstenite).
-The HTTP parser, gzip, JSON and sessions are part of the library.
+The HTTP parser, gzip, sessions, an HTTP client and a test client are part of the library, and
+JSON goes through [serde](https://serde.rs).
 
 ## Highlights
 
@@ -11,9 +12,9 @@ The HTTP parser, gzip, JSON and sessions are part of the library.
   buffer, a byte array, a file by its path or a stream. A handler that can fail returns
   `rexpress::Result` and uses `?`.
 - **Monolithic build.** Your handlers and the server with HTTP, WebSocket, static file serving,
-  gzip, sessions and JSON compile into one native binary, and the library's only direct
-  dependencies are mio and tungstenite, with no async runtime. Static files and the frontend bundle stay on disk and are read from the directory you
-  configure. The `react-ssr` example links V8 into the same binary and renders React inside
+  gzip, sessions and JSON compile into one native binary. The library's direct dependencies are
+  mio, tungstenite and, for JSON with structs, serde, with no async runtime. Static files and
+  the frontend bundle stay on disk and are read from the directory you configure. The `react-ssr` example links V8 into the same binary and renders React inside
   the server process: Node.js is used to build the frontend bundle, the running server does
   not need it.
 
@@ -24,7 +25,9 @@ The HTTP parser, gzip, JSON and sessions are part of the library.
 | `app.get("/users/:id", ...)` with `req.params.id` | `server.get("/users/:id", ...)` with `req.params["id"]` |
 | `throw createError(404, "no such todo")` with `http-errors` | `return Err(HttpError::not_found("no such todo"))` |
 | error middleware `app.use((err, req, res, next) => ...)` | `server.on_error(\|err, req, res\| ...)` |
-| `res.status(201).json(body)` | `res.status(201).json(body)` |
+| `res.status(201).json(todo)` | `res.status(201).json(&todo)`, where `Todo` derives `Serialize` |
+| `req.body` after `express.json()` | `let todo: NewTodo = req.json()?;`, see [JSON](#json) |
+| `await fetch(url)` | `client::get(url).send()?`, see [HTTP client](#http-client) |
 | `res.sendFile(path)` | `res.send_file(path)` |
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
 | `app.use("/static", express.static("public"))` | `server.set_static_directory("public")` |
@@ -47,6 +50,10 @@ response.
 - Express-style middleware by path prefix
 - Handlers and middleware that return `rexpress::Result`, and `HttpError` for answers such as
   `404`
+- JSON with structs through serde: `res.json(&todo)`, `req.json::<NewTodo>()`,
+  `req.query_as::<Filter>()`
+- An HTTP client for calls to other services, with keep-alive connections, timeouts and
+  redirects
 - WebSocket on the same port, with broadcast to every connected client across all workers
 - Server-side sessions in memory or in your own storage
 - Slowloris timeouts, a connection limit, graceful shutdown on Ctrl+C and SIGTERM
@@ -84,11 +91,15 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 | `react-ssr` | http://127.0.0.1:7879 | React rendered in V8 inside the server, hydration in the browser, sessions in memory |
 | `websocket-chat` | http://127.0.0.1:7881 | Chat in the browser over WebSocket, broadcast to every open tab, online counter |
 | `auth-middleware` | http://127.0.0.1:7880 | Middleware that sends visitors who are not logged in to a login form, account page, name change over a JSON API, request logging, sessions in memory |
+| `http-proxy` | http://127.0.0.1:7882 | An HTTP gate: passes every request on to another server with the HTTP client and prints the exchange |
+| `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list with structs through serde, and tests of every status it answers |
 
 ```sh
 cargo run -p basic
 cargo run -p auth-middleware
 cargo run -p websocket-chat
+cargo run -p todo-api
+cargo run -p http-proxy -- http://127.0.0.1:7878  # in front of basic; --verbose prints headers and bodies
 ```
 
 Each example has tests that send requests to the app with the test client, without a port:
@@ -111,6 +122,7 @@ The first build of `react-ssr` downloads a prebuilt V8 library.
 |---|---|---|
 | [mio](https://crates.io/crates/mio) 1.2, with libc and log | rexpress | Non-blocking sockets and the epoll event loop |
 | [tungstenite](https://crates.io/crates/tungstenite) 0.30 without default features, with bytes, rand and thiserror | rexpress | WebSocket frames, ping and pong, close handshake |
+| [serde](https://crates.io/crates/serde) 1, [serde_json](https://crates.io/crates/serde_json) 1, [serde_urlencoded](https://crates.io/crates/serde_urlencoded) 0.7 | rexpress, with the `serde` feature, on by default | Structs to and from JSON and query strings |
 | [v8](https://crates.io/crates/v8) 135 | `react-ssr` example | V8 JavaScript engine linked into the server |
 | [deno_core_icudata](https://crates.io/crates/deno_core_icudata) 0.74 | `react-ssr` example | ICU data for `Intl` and `toLocaleString` in V8 |
 | React 19, react-dom 19 | `react-ssr` example | UI rendered on the server and hydrated in the browser |
@@ -186,7 +198,8 @@ server.get("/docs/*page", |req, res| {
 
 ### Shared state
 
-Handlers are shared by all worker threads, so shared state goes into `Arc`, atomics or a `Mutex`:
+Handlers are shared by all worker threads, so shared state goes into `Arc`, atomics or a `Mutex`.
+[examples/todo-api](examples/todo-api/src/lib.rs) keeps its list in an `Arc<Mutex<...>>`.
 
 ```rust
 use std::sync::{
@@ -197,7 +210,7 @@ use std::sync::{
 let hits = Arc::new(AtomicU64::new(0));
 server.get("/hits", move |_req, res| {
     let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
-    res.json(format!(r#"{{"hits":{n}}}"#));
+    res.text(format!("{n} hits"));
 });
 ```
 
@@ -206,24 +219,24 @@ server.get("/hits", move |_req, res| {
 | Field or method | Description |
 |---|---|
 | `req.method`, `req.path`, `req.query` | Parts of the request line |
+| `req.original_url()` | The path and query as the client sent them, before decoding, like `req.originalUrl` in Express: `/a%20b?x=1`, where `req.path` is `/a b` |
 | `req.params["id"]`, `req.params.get("id")` | Values of the route's parameters, like `req.params.id` in Express; see [Route parameters](#route-parameters) |
 | `req.body`, `req.body_str()` | Body as bytes, or as text (invalid UTF-8 is replaced) |
-| `req.header("content-type")` | Header value; the name is case-insensitive |
+| `req.header("content-type")` | Header value; the name is case-insensitive. A header sent several times has its values joined with `, `, or `; ` for `Cookie` |
+| `req.headers()` | All headers in the order they came, with lowercase names, like `req.headers` in Express |
 | `req.cookie("name")` | Cookie value |
 | `req.query_param("next")` | Decoded value of a query string parameter, like `req.query.next` in Express |
 | `req.form()` | Body decoded as `application/x-www-form-urlencoded` into a `HashMap<String, String>`, like `express.urlencoded()` |
+| `req.json::<T>()`, `req.query_as::<T>()` | Body or query string read into a struct; see [JSON](#json) |
 | `req.session()`, `req.existing_session()` | Session of the request, loaded from the store on first use; see [Sessions](#sessions) |
 | `req.locals` | `HashMap<String, String>` for passing values from middleware to the handler |
 | `req.worker()` | Index of the worker thread that handles the request |
 
 ```rust
-use rexpress::{HttpError, json};
-
 server.post("/api/hello", |req, res| {
-    let body = json::parse(&req.body_str()).map_err(HttpError::bad_request)?;
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("stranger");
-    res.json(format!(r#"{{"hello":"{}"}}"#, json::escape(name)));
-    Ok(())
+    let name = req.form().remove("name").unwrap_or_else(|| "stranger".to_owned());
+    let agent = req.header("user-agent").unwrap_or("no user agent");
+    res.text(format!("Hello, {name}! Your browser: {agent}"));
 });
 ```
 
@@ -236,17 +249,24 @@ The handler gets `res`, a response with status `200` and no body, and fills it i
 | `res.status(code)` | Sets the status |
 | `res.status_code()` | Reads the status, for example in a middleware after `next.run` |
 | `res.content_type(value)` | Sets `Content-Type` |
-| `res.set_header(name, value)`, `res.remove_header(name)`, `res.header(name)` | Set, remove or read a header |
+| `res.set_header(name, value)`, `res.remove_header(name)`, `res.header(name)` | Set, remove or read a header, like `res.set` and `res.get` in Express. `Content-Type` is the same as `res.content_type` |
+| `res.append_header(name, value)` | Adds a header next to those with the same name, like `res.append` in Express: two `Set-Cookie` headers send two cookies |
 | `res.send(body)` | Sends a string, a `Vec<u8>` buffer, a `&[u8]` slice or a byte array such as `b"..."`; unless a content type is set, strings go as `text/html` and bytes as `application/octet-stream` |
-| `res.text(body)`, `res.html(body)`, `res.json(body)` | Send a string as `text/plain`, `text/html` or `application/json` |
+| `res.text(body)`, `res.html(body)` | Send a string as `text/plain` or `text/html` |
+| `res.json(&value)`, `res.json_text(text)` | Send a struct or any other `Serialize` value as JSON, or ready JSON text; see [JSON](#json) |
 | `res.send_file(path)` | Sends the file at `path` with a `Content-Type` from its extension, `ETag`, `Last-Modified`, `Range` support and gzip; returns `io::Result<()>` |
 | `res.stream(chunks)` | Sends a body from an iterator of strings or byte vectors |
 | `res.redirect(location)` | Sends `303 See Other` with a `Location` header |
 
-`status`, `content_type`, `set_header` and `remove_header` return `res`, so calls chain:
-`res.status(201).json(body)`. A handler that sets no body sends the status with an empty body.
-rexpress sets `Date`, `Server`, `Connection` (with `Keep-Alive`) and `Content-Length` or
-`Transfer-Encoding` itself, so these are not set as headers.
+`status`, `content_type`, `set_header`, `append_header` and `remove_header` return `res`, so
+calls chain: `res.status(201).json(&todo)`. A handler that sets no body sends the status with an
+empty body.
+
+rexpress writes `Content-Length` or `Transfer-Encoding`, `Connection` and `Keep-Alive` itself, from
+the body and the connection, and does not send an app's values for them. `Connection: close` from
+an app closes the connection after the response, and an app's `Content-Length` goes out in the
+answer to `HEAD` that has no body, as a proxy needs. rexpress also writes `Date` and
+`Server: rexpress`, unless the app sets its own.
 
 ```rust
 server.get("/old", |_req, res| res.redirect("/new"));
@@ -491,12 +511,91 @@ server.register_websocket("/ws", |ws, event| {
 
 ## JSON
 
-`rexpress::json` is a small JSON module:
+Requests and answers are structs, read and written by [serde](https://serde.rs) with the `serde`
+feature, which is on by default. The app needs serde for `derive`:
+`serde = { version = "1", features = ["derive"] }`.
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize)]
+struct Todo {
+    id: u64,
+    title: String,
+    done: bool,
+}
+
+#[derive(Deserialize)]
+struct NewTodo {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct Filter {
+    done: Option<bool>, // ?done=true, or no done at all
+}
+
+server.post("/todos", |req, res| {
+    let new: NewTodo = req.json()?; // a bad body ends the handler here, and the client gets 400 or 415
+    res.status(201).json(&Todo { id: 1, title: new.title, done: false });
+    Ok(())
+});
+
+server.get("/todos", |req, res| {
+    let filter: Filter = req.query_as()?; // ?done=maybe ends the handler here with 400
+    let todos: Vec<Todo> = load_todos(filter.done);
+    res.json(&todos);
+    Ok(())
+});
+```
+
+| Express | rexpress |
+|---|---|
+| `res.json(todo)` | `res.json(&todo)`: a struct, a vector, a map, any `Serialize` value |
+| `res.type("json").send(text)` | `res.json_text(text)`: ready JSON text, as it is |
+| `express.json()`, then `req.body` | `let todo: NewTodo = req.json()?;` |
+| `req.query` | `let filter: Filter = req.query_as()?;` |
+
+`req.json()` returns `Result<T, HttpError>`: the struct, or an error with a status and the
+reason. With `?` the handler ends at the error, and rexpress answers the client with its status,
+as for any [error](#errors). For the handlers above:
+
+| Request | Answer |
+|---|---|
+| `POST /todos`, `{"title":"Buy milk"}` with `Content-Type: application/json` | `201` and the new todo |
+| `POST /todos`, `{title` | `400` `{"error":"invalid JSON body: key must be a string at line 1 column 2"}` |
+| `POST /todos`, `{}` | `400` ``{"error":"invalid JSON body: missing field `title` at line 1 column 2"}`` |
+| `POST /todos`, a form `title=x` | `415` `{"error":"expected a JSON body with Content-Type: application/json"}` |
+| `GET /todos?done=maybe` | `400` ``{"error":"invalid query string: provided string was not `true` or `false`"}`` |
+
+`application/json` may have parameters, such as `; charset=utf-8`, and other `+json` types, such
+as `application/merge-patch+json`, are JSON too.
+
+To answer in your own way, take the `Result` apart with `match` in place of `?`:
+
+```rust
+server.post("/todos", |req, res| match req.json::<NewTodo>() {
+    Ok(new) => res.status(201).json(&Todo { id: 1, title: new.title, done: false }),
+    Err(err) => res.status(err.status()).text(err.message()), // 400 or 415, and the reason
+});
+```
+
+[`server.on_error`](#errors) changes the answer to these errors for every handler at once.
+
+- `res.json` takes a reference, `&todo`, so the value stays with the handler.
+- Text is `Serialize` too, as a JSON string: `res.json("{\"ok\":true}")` sends
+  `"{\"ok\":true}"` in quotes. Ready JSON text goes with `res.json_text(r#"{"ok":true}"#)`.
+- A value that serde cannot turn into JSON, such as a map with keys that are not strings, is a
+  bug in the handler: `res.json` panics, and the client gets `500`.
+- [examples/todo-api](examples/todo-api/src/lib.rs) is a whole API with structs in and out.
+
+Without serde, with `default-features = false`, there are `res.json_text` and the small
+`rexpress::json` module:
 
 - `json::parse(text)` returns `Result<Value, String>`
 - `Value` is `Null`, `Bool`, `Number(f64)`, `String`, `Array` or `Object(BTreeMap)`, with the
   helpers `get`, `as_str`, `as_f64` and `as_object`
-- `value.to_string()` serializes a value
+- `value.to_string()` serializes a value; with serde, `res.json(&value)` sends it too
 - `json::escape(text)` escapes text for use inside a JSON string
 
 ```rust
@@ -508,8 +607,126 @@ server.get("/api/items", |_req, res| {
         ("ok".to_owned(), Value::Bool(true)),
         ("items".to_owned(), Value::Array(vec![Value::Number(1.0), Value::Number(2.0)])),
     ]));
-    res.json(body.to_string());
+    res.json_text(body.to_string());
 });
+```
+
+## HTTP client
+
+`rexpress::client` makes requests to other services, like `fetch` in Node.js. It speaks HTTP/1.1
+over `std::net` and needs no other crates:
+
+```rust
+use std::time::Duration;
+use rexpress::client::{self, HttpClient};
+
+// A one-off request goes through a shared client with the default settings.
+let res = client::get("http://127.0.0.1:7878/api/users").send()?;
+println!("{} {}", res.status(), res.text());
+
+// A JSON answer read into structs that derive `Deserialize`.
+let todos: Vec<Todo> = client::get("http://127.0.0.1:7883/todos").send()?.json_as()?;
+
+// A client of your own holds settings; its clones share its open connections.
+let api = HttpClient::new().timeout(Duration::from_secs(5));
+server.get("/weather", move |_req, res| {
+    let forecast = api.get("http://127.0.0.1:9000/forecast?city=Kyiv").send()?;
+    res.status(forecast.status()).json_text(forecast.text());
+    Ok(())
+});
+```
+
+| fetch | rexpress |
+|---|---|
+| `await fetch(url)` | `client::get(url).send()?` |
+| `fetch(url, { method: "POST", body: "text" })` | `client::post(url).body("text").send()?` |
+| `headers: { Accept: "text/html" }` | `.header("Accept", "text/html")` |
+| `body: JSON.stringify(todo)` with `Content-Type: application/json` | `.json(&todo)`, or `.json_text(text)` |
+| `body: new URLSearchParams({ q: "x" })` | `.form([("q", "x")])` |
+| `headers: { Cookie: "SID=1" }` | `.cookie("SID", "1")` |
+| `res.status`, `res.headers.get(name)` | `res.status()`, `res.header(name)`, `res.headers()` |
+| `await res.text()`, `await res.json()` | `res.text()`, `res.json()?`, `res.json_as::<T>()?`, `res.body()` |
+| `signal: AbortSignal.timeout(5000)` | `HttpClient::new().timeout(Duration::from_secs(5))` |
+| `redirect: "manual"` | the default; `HttpClient::new().follow_redirects(5)` follows them |
+
+`client::request("PROPFIND", url)` and `api.request("PROPFIND", url)` take any method.
+`res.url()` is the URL of the answer, the last one after redirects, and `res.into_body()` takes
+the body out without a copy.
+
+### Errors of the client
+
+`send()` returns `Result<ClientResponse, ClientError>`. An answer with any status, `404` and
+`500` included, is a `ClientResponse`, as with `fetch`. A `ClientError` means that there is no
+answer. With `?` in a handler it becomes a `500`, as any other error does. To answer in your own
+way, take the `Result` apart with `match`, as a gateway does:
+
+```rust
+use std::time::Duration;
+use rexpress::client::HttpClient;
+
+let api = HttpClient::new().timeout(Duration::from_secs(5));
+server.get("/users", move |_req, res| match api.get("http://127.0.0.1:7878/api/users").send() {
+    Ok(answer) => res.status(answer.status()).json_text(answer.text()), // 200, 404, 500: as it came
+    Err(err) if err.is_timeout() => res.status(504).text("Gateway Timeout"),
+    Err(err) => {
+        eprintln!("{err}"); // GET http://127.0.0.1:7878/api/users: cannot connect to ...
+        res.status(502).text("Bad Gateway");
+    }
+});
+```
+
+`err.kind()` tells what happened, and the text of the error names the request and the reason:
+
+| What happened | `err.kind()` | `err.to_string()` |
+|---|---|---|
+| Nothing listens on the port, or the host name is unknown | `ErrorKind::Connect` | `GET http://127.0.0.1:7878/api/users: cannot connect to 127.0.0.1:7878: Connection refused (os error 111)` |
+| The server sent nothing for `read_timeout` | `ErrorKind::Timeout` | `GET http://127.0.0.1:7878/api/users: the server sent nothing for 30s` |
+| The request took longer than `timeout` | `ErrorKind::Timeout` | `GET http://127.0.0.1:7878/api/users: the request took longer than its timeout of 5s` |
+| The server closed the connection | `ErrorKind::Io` | `GET http://127.0.0.1:7878/api/users: the server closed the connection without an answer` |
+| `https://`, a malformed URL, a header with a line break | `ErrorKind::InvalidRequest` | `GET https://example.com/: https:// is not supported yet: the client speaks http:// only` |
+| The answer is not HTTP/1.1 | `ErrorKind::InvalidResponse` | `GET http://127.0.0.1:7878/api/users: the answer does not start with an HTTP/1.1 status line: "garbage"` |
+| The body is over `max_body_size` | `ErrorKind::TooLarge` | `GET http://127.0.0.1:7878/api/users: the body is over the limit of 16777216 bytes` |
+| More redirects than `follow_redirects` allows | `ErrorKind::TooManyRedirects` | `GET http://127.0.0.1:7878/api/users: more than 5 redirects; the next one goes to /login` |
+| `res.json()` or `res.json_as::<T>()` on a body that does not fit | `ErrorKind::Json` | ``GET http://127.0.0.1:7878/api/users: the body does not fit the type (missing field `title` at line 1 column 2); body: {}`` |
+
+`err.is_timeout()` is `err.kind() == ErrorKind::Timeout`. `res.json()` and `res.json_as()` return
+a `Result` too, so `?` and `match` work on them the same way.
+
+### How the client works
+
+- The client keeps a connection open after a request, and the next request to the same host and
+  port goes on it. An idle connection is kept for a second less than the server's
+  `Keep-Alive: timeout`, or 4 seconds. A `GET`, `HEAD`, `PUT`, `DELETE` or `OPTIONS` that finds
+  its idle connection closed by the server goes again on a new one.
+- The body comes as the server sends it: with `Accept-Encoding: gzip` in the request, a gzipped
+  body stays gzipped. The client reads the whole body into memory.
+- `res.cookie("SID")` reads a cookie that the answer sets. The client keeps no cookies between
+  requests.
+- `https://` is not supported yet: it is an error.
+- The client blocks the thread until the answer comes. In a handler it blocks the worker, so the
+  worker's other connections wait too.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `timeout(duration)` | none | The whole request: connecting, sending, the answer with its body, redirects included |
+| `connect_timeout(duration)` | 10 s | Waiting for a connection |
+| `read_timeout(duration)` | 30 s | Waiting for the server while sending the request or reading the answer |
+| `max_body_size(bytes)` | 16 MiB | The largest body of an answer |
+| `follow_redirects(max)` | 0 | Follow up to `max` redirects; `303`, and `302` after a `POST`, go on as `GET` |
+
+[examples/http-proxy](examples/http-proxy/src/lib.rs) is a gateway built on the client. It passes
+every request on to another server, answers with that server's answer, and prints the exchange:
+
+```sh
+cargo run -p basic                                # the server behind the proxy, port 7878
+cargo run -p http-proxy -- http://127.0.0.1:7878  # the proxy, port 7882; --verbose adds headers and bodies
+curl -i http://127.0.0.1:7882/api/status
+```
+
+```
+[w11] GET /api/status -> 200 application/json, 65 B in 1.03 ms
+[w10] POST /api/login, 5 B -> 200 application/json, 16 B in 1.60 ms
+[w15] GET /api/status -> 502 in 0.38 ms: GET http://127.0.0.1:7878/api/status: cannot connect to 127.0.0.1:7878: Connection refused (os error 111)
 ```
 
 ## Static files
@@ -750,12 +967,12 @@ fn login_me_logout() {
 | `.get(path)`, `.post(path)`, `.put`, `.patch`, `.delete`, `.head`, `.options` | The same names; `.request("PROPFIND", path)` for other methods |
 | `.set("Accept", "text/html")` | `.header("Accept", "text/html")` |
 | `.set("Cookie", "theme=dark")` | `.cookie("theme", "dark")` |
-| `.send({ name: "alice" })` | `.json_text(r#"{"name":"alice"}"#)` |
+| `.send({ name: "alice" })` | `.json(&NewUser { name: "alice".into() })`, or `.json_text(r#"{"name":"alice"}"#)` |
 | `.type("form").send({ name: "alice" })` | `.form([("name", "alice")])` |
 | `.send("raw text")` | `.body("raw text")` |
 | `.expect(200)` | `.send().expect_status(200)` |
 | `.expect("Content-Type", "application/json")` | `.expect_header("content-type", "application/json")` |
-| `res.status`, `res.headers`, `res.text`, `res.body` | `res.status()`, `res.header(name)`, `res.headers()`, `res.text()`, `res.json()`, `res.body()` |
+| `res.status`, `res.headers`, `res.text`, `res.body` | `res.status()`, `res.header(name)`, `res.headers()`, `res.text()`, `res.json()`, `res.json_as::<Todo>()`, `res.body()` |
 
 - In supertest `.send(body)` sets the body. Here `.send()` sends the request.
 - A failed `expect_status` or `expect_header` shows the request, the status and the start of the
@@ -764,6 +981,14 @@ fn login_me_logout() {
   ```
   GET /api/me: expected status 200, got 401
   body: {"error":"not logged in"}
+  ```
+
+- `res.json_as::<Todo>()` reads the body into a struct. A body that does not fit fails the test
+  with serde's reason and the start of the body:
+
+  ```
+  GET /todos/1: the body does not fit the type (missing field `done` at line 1 column 20)
+  body: {"id":1,"title":"x"}
   ```
 
 - `res.cookie("SID")` reads a cookie that the response sets, and `agent.cookie("SID")` a cookie
@@ -785,6 +1010,10 @@ The tests of the examples:
   that never leads to another site, the name change over JSON, escaping and logout.
 - [examples/websocket-chat/tests/chat.rs](examples/websocket-chat/tests/chat.rs): the page and the
   answer to the WebSocket handshake.
+- [examples/todo-api/tests/todos.rs](examples/todo-api/tests/todos.rs): every status of a JSON API,
+  with structs sent by `.json(&value)` and read by `json_as::<T>()`.
+- [examples/http-proxy/tests/proxy.rs](examples/http-proxy/tests/proxy.rs): requests through the
+  proxy to a fake upstream on a `TcpListener`, which records what reaches it.
 - [examples/react-ssr/tests/ssr.rs](examples/react-ssr/tests/ssr.rs): the page that React renders
   in V8, and the visit counter. On recent Intel and AMD CPUs, V8 runs only in the thread that set
   it up and in threads started from it afterwards. The test harness starts its threads earlier,
@@ -792,6 +1021,8 @@ The tests of the examples:
 
 [rexpress/tests/testing.rs](rexpress/tests/testing.rs) shows the rest of the client: forms,
 cookies, `HEAD`, the request limits, `Range`, streams and failure messages.
+[rexpress/tests/client.rs](rexpress/tests/client.rs) tests the HTTP client against a rexpress
+server on a real port and against fake servers.
 
 ## Project layout
 
@@ -801,6 +1032,8 @@ examples/basic/            pages, JSON API, sessions in JSON files
 examples/react-ssr/        React SSR in V8, sessions in memory
 examples/auth-middleware/  middleware with a login form, sessions in memory
 examples/websocket-chat/   chat over WebSocket with a browser page
+examples/todo-api/         JSON API with structs through serde
+examples/http-proxy/       HTTP gate in front of another server, with the HTTP client
 ```
 
 In each example `src/lib.rs` builds the app, `src/main.rs` starts it, and `tests/` tests it.
@@ -814,3 +1047,33 @@ cargo test --workspace
 Each example has its own tests of the app over HTTP, for example `cargo test -p basic`. The
 `react-ssr` tests need the frontend built (see [Examples](#examples)); without it they pass with a
 note.
+
+## Benchmark
+
+`scripts/bench.sh` builds the `basic` example in release mode, starts it, loads `/api/status`
+with [oha](https://github.com/hatoo/oha) and prints a summary table. It needs `oha`
+(`cargo install oha`) and `taskset`. Run it with no options to see all of them.
+
+```sh
+./scripts/bench.sh -s 0-7 -c 8-13 -n 1000000
+```
+
+- `-s 0-7`: the server runs on CPUs 0 to 7, one worker per CPU.
+- `-c 8-13`: oha runs on CPUs 8 to 13, so it does not take CPU time from the server.
+- `-n 1000000`: one million requests in each run.
+
+My Intel Core Ultra 7 265T, a 35 W processor, handles this, with the server on its 8 performance
+cores and oha on 6 of its efficient cores:
+
+```
+==> summary (server CPUs: 0-7, oha CPUs: 8-13, 1000000 requests per run, no rate limit)
+mode            conns        req/s      total time      average          p99      slowest   success
+keep-alive        100       930104    1075.1487 ms    0.1049 ms    3.5314 ms   24.5378 ms   100.00%
+keep-alive        250      1023552     976.9899 ms    0.2411 ms    6.4776 ms   49.5979 ms   100.00%
+keep-alive        500      1055161     947.7229 ms    0.4527 ms    7.0960 ms   25.2966 ms   100.00%
+no keep-alive     100       181715    5503.1091 ms    0.5452 ms    7.9388 ms   34.3615 ms   100.00%
+```
+
+`average`, `p99` and `slowest` are response times. With keep-alive, connections are reused and the
+server answers about a million requests per second. The last run opens a new connection for every
+request, so each request also pays for a TCP handshake.

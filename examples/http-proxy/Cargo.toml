@@ -1,0 +1,9 @@
+[package]
+name = "http-proxy"
+description = "Example: an HTTP gate that passes requests on to another server with rexpress::client"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }

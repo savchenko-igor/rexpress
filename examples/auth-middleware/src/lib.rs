@@ -4,7 +4,8 @@ use std::{
     time::Instant,
 };
 
-use rexpress::{HttpError, HttpServer, MemorySessionStore, Next, Request, Response, html_escape, json};
+use rexpress::{HttpError, HttpServer, MemorySessionStore, Next, Request, Response, html_escape};
+use serde::{Deserialize, Serialize};
 
 const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
 
@@ -109,7 +110,7 @@ fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {
         None if matches!(req.method.as_str(), "GET" | "HEAD") => {
             res.redirect(&format!("{LOGIN_PATH}?next={}", percent_encode(&req.path)));
         }
-        None => res.status(401).json(r#"{"error":"log in first"}"#),
+        None => res.status(401).json_text(r#"{"error":"log in first"}"#),
     }
 }
 
@@ -155,12 +156,20 @@ fn account_page(req: &mut Request, res: &mut Response, users: &Users) {
     );
 }
 
+#[derive(Deserialize)]
+struct NameChange {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct Renamed<'a> {
+    login: &'a str,
+    name: &'a str,
+}
+
 fn change_name(req: &mut Request, res: &mut Response, users: &Users) -> rexpress::Result {
     let login = req.locals.get("login").cloned().unwrap_or_default();
-    let name = json::parse(&req.body_str())
-        .ok()
-        .and_then(|body| body.get("name").and_then(|v| v.as_str()).map(|s| s.trim().to_owned()))
-        .ok_or_else(|| HttpError::bad_request(r#"send JSON like {"name":"Alice"}"#))?;
+    let name = req.json::<NameChange>()?.name.trim().to_owned();
 
     if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
         return Err(HttpError::bad_request(format!("name must be 1 to {MAX_NAME_LEN} characters")));
@@ -168,7 +177,7 @@ fn change_name(req: &mut Request, res: &mut Response, users: &Users) -> rexpress
     if !users.rename(&login, name.clone()) {
         return Err(HttpError::not_found("account not found"));
     }
-    res.json(format!(r#"{{"login":"{}","name":"{}"}}"#, json::escape(&login), json::escape(&name)));
+    res.json(&Renamed { login: &login, name: &name });
     Ok(())
 }
 

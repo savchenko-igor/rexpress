@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 rexpress = { path = "../../rexpress" }
+serde.workspace = true

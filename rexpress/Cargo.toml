@@ -4,6 +4,16 @@ description = "Lightweight multithreaded HTTP/1.1 and WebSocket server on mio in
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["serde"]
+serde = ["dep:serde", "dep:serde_json", "dep:serde_urlencoded"]
+
 [dependencies]
 mio = { version = "1.2.5", features = ["os-poll", "net"] }
 tungstenite = { version = "0.30", default-features = false }
+serde = { version = "1.0.220", optional = true }
+serde_json = { version = "1.0.140", optional = true }
+serde_urlencoded = { version = "0.7.1", optional = true }
+
+[dev-dependencies]
+serde.workspace = true

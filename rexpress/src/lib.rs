@@ -1,7 +1,9 @@
+pub mod client;
 mod error;
 mod gzip;
 pub mod http;
 pub mod json;
+mod message;
 mod middleware;
 mod server;
 pub mod session;

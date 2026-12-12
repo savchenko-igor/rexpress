@@ -468,12 +468,22 @@ impl Worker {
         upgrading: bool,
     ) {
         let Response { status, content_type, headers, body, .. } = response;
+        let app_header = |name: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v);
+
+        let close = |value: &String| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close"));
+        if app_header("connection").is_some_and(close) {
+            keep_alive = false;
+            conn.close_after_write = true;
+        }
 
         let bodyless = !http::has_body(status);
         let framing = if bodyless {
             Framing::None
         } else {
             match &body {
+                Body::Empty if head_only => {
+                    Framing::Length(app_header("content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+                }
                 Body::Empty => Framing::Length(0),
                 Body::Bytes(bytes) => Framing::Length(bytes.len() as u64),
                 Body::File { len, .. } => Framing::Length(*len),
@@ -487,12 +497,13 @@ impl Worker {
         }
 
         let mut head = Vec::with_capacity(256);
-        let _ = write!(
-            head,
-            "HTTP/1.1 {status} {}\r\nDate: {}\r\nServer: {SERVER_NAME}\r\n",
-            http::reason_phrase(status),
-            self.http_date()
-        );
+        let _ = write!(head, "HTTP/1.1 {status} {}\r\n", http::reason_phrase(status));
+        if app_header("date").is_none() {
+            let _ = write!(head, "Date: {}\r\n", self.http_date());
+        }
+        if app_header("server").is_none() {
+            let _ = write!(head, "Server: {SERVER_NAME}\r\n");
+        }
         if let (Some(content_type), false) = (content_type, bodyless) {
             let _ = write!(head, "Content-Type: {content_type}\r\n");
         }
@@ -515,6 +526,9 @@ impl Worker {
             head.extend_from_slice(b"Connection: close\r\n");
         }
         for (name, value) in &headers {
+            if http::is_managed_header(name) {
+                continue;
+            }
             if !http::header_is_safe(name, value) {
                 self.log(&format!("dropping header {name:?} with CR/LF"));
                 continue;

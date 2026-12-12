@@ -1,6 +1,8 @@
 use std::{borrow::Cow, collections::HashMap, ops::Index, sync::Arc};
 
 use super::form;
+#[cfg(feature = "serde")]
+use crate::HttpError;
 use crate::session::{self, CookieUpdate, SESSION_COOKIE, Session, SessionHandle, Sessions, StoreError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,8 +15,9 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub query: String,
+    pub(crate) original_url: String,
     pub version: Version,
-    pub(crate) headers: HashMap<String, String>,
+    pub(crate) headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub params: Params,
     pub locals: HashMap<String, String>,
@@ -31,9 +34,15 @@ impl Request {
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .get(&name.to_ascii_lowercase())
-            .map(String::as_str)
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.headers.iter().map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    pub fn original_url(&self) -> &str {
+        &self.original_url
     }
 
     pub fn header_has_token(&self, name: &str, token: &str) -> bool {
@@ -54,6 +63,20 @@ impl Request {
 
     pub fn body_str(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.body)
+    }
+
+    #[cfg(feature = "serde")]
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, HttpError> {
+        if !self.header("content-type").is_some_and(is_json_type) {
+            return Err(HttpError::new(415, "expected a JSON body with Content-Type: application/json"));
+        }
+        serde_json::from_slice(&self.body).map_err(|e| HttpError::bad_request(format!("invalid JSON body: {e}")))
+    }
+
+    #[cfg(feature = "serde")]
+    pub fn query_as<T: serde::de::DeserializeOwned>(&self) -> Result<T, HttpError> {
+        serde_urlencoded::from_str(&self.query)
+            .map_err(|e| HttpError::bad_request(format!("invalid query string: {e}")))
     }
 
     pub fn cookie(&self, name: &str) -> Option<&str> {
@@ -103,6 +126,12 @@ impl Request {
             Version::Http10 => self.header_has_token("connection", "keep-alive"),
         }
     }
+}
+
+#[cfg(feature = "serde")]
+fn is_json_type(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    essence == "application/json" || (essence.starts_with("application/") && essence.ends_with("+json"))
 }
 
 #[derive(Clone, Debug, Default)]

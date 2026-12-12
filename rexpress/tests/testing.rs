@@ -111,8 +111,8 @@ fn session_server() -> HttpServer {
     server.get("/me", |req, res| {
         let session = req.existing_session().unwrap();
         match session.as_ref().and_then(|s| s.get("user")) {
-            Some(user) => res.json(format!(r#"{{"user":"{}"}}"#, json::escape(user))),
-            None => res.status(401).json(r#"{"error":"not logged in"}"#),
+            Some(user) => res.json_text(format!(r#"{{"user":"{}"}}"#, json::escape(user))),
+            None => res.status(401).json_text(r#"{"error":"not logged in"}"#),
         }
     });
     server.post("/logout", |req, res| {

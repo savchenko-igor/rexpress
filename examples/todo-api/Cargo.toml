@@ -1,0 +1,10 @@
+[package]
+name = "todo-api"
+description = "Example: a JSON API for a to-do list, with structs through serde"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }
+serde.workspace = true

@@ -134,7 +134,7 @@ pub(crate) fn default_error_handler(error: &HttpError, req: &mut Request, res: &
     if error.status >= 500 {
         eprintln!("{} {} -> {}: {error}", req.method, req.path, error.status);
     }
-    res.status(error.status).json(format!(r#"{{"error":"{}"}}"#, json::escape(&error.message)));
+    res.status(error.status).json_text(format!(r#"{{"error":"{}"}}"#, json::escape(&error.message)));
 }
 
 pub(crate) fn run_guarded(

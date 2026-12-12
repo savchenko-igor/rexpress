@@ -2,13 +2,44 @@ mod json_session_store;
 
 use std::{fs, path::PathBuf, time::SystemTime};
 
-use rexpress::{HttpError, HttpServer, Request, Response, SessionStore, html_escape, http::format_http_date, json};
+use rexpress::{HttpError, HttpServer, Request, Response, SessionStore, html_escape, http::format_http_date};
+use serde::Serialize;
 
 pub use json_session_store::JsonFileSessionStore;
 
 const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
 
-const USERS: [(u32, &str); 2] = [(1, "alice"), (2, "bob")];
+#[derive(Serialize)]
+struct User {
+    id: u32,
+    name: &'static str,
+}
+
+const USERS: [User; 2] = [User { id: 1, name: "alice" }, User { id: 2, name: "bob" }];
+
+#[derive(Serialize)]
+struct Status {
+    status: &'static str,
+    server: &'static str,
+    version: &'static str,
+    worker: usize,
+}
+
+#[derive(Serialize)]
+struct Visits {
+    visits: u64,
+}
+
+#[derive(Serialize)]
+struct LoggedIn<'a> {
+    user: &'a str,
+}
+
+#[derive(Serialize)]
+struct Me<'a> {
+    user: &'a str,
+    login_time: &'a str,
+}
 
 pub fn app(store: impl SessionStore + 'static) -> HttpServer {
     let mut server = HttpServer::new("127.0.0.1:7878");
@@ -21,13 +52,10 @@ pub fn app(store: impl SessionStore + 'static) -> HttpServer {
     server.get("/account", account_page);
 
     server.get("/api/status", |req, res| {
-        res.json(format!(r#"{{"status":"ok","server":"rexpress","version":"0.1.0","worker":{}}}"#, req.worker()));
+        res.json(&Status { status: "ok", server: "rexpress", version: "0.1.0", worker: req.worker() });
     });
 
-    server.get("/api/users", |_req, res| {
-        let users: Vec<String> = USERS.iter().map(user_json).collect();
-        res.json(format!("[{}]", users.join(",")));
-    });
+    server.get("/api/users", |_req, res| res.json(&USERS));
     server.get("/api/users/:id", user);
 
     server.get("/api/stream", |_req, res| {
@@ -49,15 +77,11 @@ fn page(name: &str) -> PathBuf {
 
 fn user(req: &mut Request, res: &mut Response) -> rexpress::Result {
     let id: Option<u32> = req.params["id"].parse().ok();
-    let Some(user) = USERS.iter().find(|(n, _)| Some(*n) == id) else {
+    let Some(user) = USERS.iter().find(|user| Some(user.id) == id) else {
         return Err(HttpError::not_found("no such user"));
     };
-    res.json(user_json(user));
+    res.json(user);
     Ok(())
-}
-
-fn user_json(&(id, name): &(u32, &str)) -> String {
-    format!(r#"{{"id":{id},"name":"{name}"}}"#)
 }
 
 fn login_page(req: &mut Request, res: &mut Response) -> rexpress::Result {
@@ -102,7 +126,7 @@ fn visits(req: &mut Request, res: &mut Response) -> rexpress::Result {
         .unwrap_or(0)
         + 1;
     session.set(("visits", visits.to_string()))?;
-    res.json(format!(r#"{{"visits":{visits}}}"#));
+    res.json(&Visits { visits });
     Ok(())
 }
 
@@ -114,7 +138,7 @@ fn login(req: &mut Request, res: &mut Response) -> rexpress::Result {
     let mut session = req.session()?;
     session.regenerate_id()?;
     session.set([("user", name.clone()), ("login_time", format_http_date(SystemTime::now()))])?;
-    res.json(format!(r#"{{"user":"{}"}}"#, json::escape(&name)));
+    res.json(&LoggedIn { user: &name });
     Ok(())
 }
 
@@ -124,7 +148,7 @@ fn me(req: &mut Request, res: &mut Response) -> rexpress::Result {
         return Err(HttpError::unauthorized("not logged in"));
     };
     let login_time = session.as_ref().and_then(|s| s.get("login_time")).unwrap_or_default();
-    res.json(format!(r#"{{"user":"{}","login_time":"{}"}}"#, json::escape(user), json::escape(login_time)));
+    res.json(&Me { user, login_time });
     Ok(())
 }
 
@@ -132,6 +156,6 @@ fn logout(req: &mut Request, res: &mut Response) -> rexpress::Result {
     if let Some(mut session) = req.existing_session()? {
         session.destroy()?;
     }
-    res.json(r#"{"ok":true}"#);
+    res.json_text(r#"{"ok":true}"#);
     Ok(())
 }

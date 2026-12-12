@@ -27,6 +27,14 @@ pub(crate) fn header_is_safe(name: &str, value: &str) -> bool {
     !name.contains(['\r', '\n']) && !value.contains(['\r', '\n'])
 }
 
+pub(crate) fn is_managed_header(name: &str) -> bool {
+    ["content-length", "transfer-encoding", "connection", "keep-alive"].iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+fn is_content_type(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-type")
+}
+
 pub trait SendBody {
     fn into_body(self) -> (Vec<u8>, &'static str);
 }
@@ -102,7 +110,7 @@ impl Response {
 
     pub(crate) fn with_json(status: u16, json: impl Into<String>) -> Self {
         let mut response = Self::with_status(status);
-        response.json(json);
+        response.json_text(json);
         response
     }
 
@@ -133,6 +141,9 @@ impl Response {
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
+        if is_content_type(name) {
+            return self.content_type.as_deref();
+        }
         self.headers
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -140,12 +151,26 @@ impl Response {
     }
 
     pub fn set_header(&mut self, name: &str, value: impl Into<String>) -> &mut Self {
+        if is_content_type(name) {
+            return self.content_type(value);
+        }
         self.remove_header(name);
         self.headers.push((name.to_owned(), value.into()));
         self
     }
 
+    pub fn append_header(&mut self, name: &str, value: impl Into<String>) -> &mut Self {
+        if is_content_type(name) {
+            return self.content_type(value);
+        }
+        self.headers.push((name.to_owned(), value.into()));
+        self
+    }
+
     pub fn remove_header(&mut self, name: &str) -> &mut Self {
+        if is_content_type(name) {
+            self.content_type = None;
+        }
         self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         self
     }
@@ -164,7 +189,13 @@ impl Response {
         self.set_body(HTML, html.into().into_bytes());
     }
 
-    pub fn json(&mut self, json: impl Into<String>) {
+    #[cfg(feature = "serde")]
+    pub fn json<T: serde::Serialize + ?Sized>(&mut self, value: &T) {
+        let bytes = serde_json::to_vec(value).unwrap_or_else(|e| panic!("res.json: the value is not JSON: {e}"));
+        self.set_body(JSON, bytes);
+    }
+
+    pub fn json_text(&mut self, json: impl Into<String>) {
         self.set_body(JSON, json.into().into_bytes());
     }
 
@@ -288,9 +319,46 @@ mod tests {
     #[test]
     fn status_and_body_chain() {
         let mut res = Response::new();
-        res.status(201).set_header("X-Id", "7").json(r#"{"ok":true}"#);
+        res.status(201).set_header("X-Id", "7").json_text(r#"{"ok":true}"#);
         assert_eq!((res.status, res.header("x-id")), (201, Some("7")));
         assert_eq!(res.content_type.as_deref(), Some(JSON));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn json_serializes_values_and_json_text_sends_text_as_is() {
+        #[derive(serde::Serialize)]
+        struct User<'a> {
+            id: u32,
+            name: &'a str,
+        }
+        let mut res = Response::new();
+        res.json(&User { id: 7, name: "Ann \"A\"" });
+        assert_eq!(bytes(&res), br#"{"id":7,"name":"Ann \"A\""}"#);
+        assert_eq!(res.content_type.as_deref(), Some(JSON));
+
+        res.json(r#"{"ok":true}"#);
+        assert_eq!(bytes(&res), br#""{\"ok\":true}""#, "text goes out as a JSON string");
+        res.json_text(r#"{"ok":true}"#);
+        assert_eq!(bytes(&res), br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn append_keeps_repeated_headers_and_content_type_is_the_type() {
+        let mut res = Response::new();
+        res.append_header("Set-Cookie", "a=1").append_header("set-cookie", "b=2");
+        let cookies: Vec<&str> = res.headers.iter().map(|(_, value)| value.as_str()).collect();
+        assert_eq!(cookies, ["a=1", "b=2"]);
+        res.set_header("Set-Cookie", "c=3");
+        assert_eq!(res.headers, [("Set-Cookie".to_owned(), "c=3".to_owned())]);
+
+        res.set_header("Content-Type", "text/csv").send("a,b");
+        assert_eq!((res.content_type.as_deref(), res.header("content-type")), (Some("text/csv"), Some("text/csv")));
+        res.append_header("content-type", "text/xml");
+        assert_eq!(res.content_type.as_deref(), Some("text/xml"));
+        assert_eq!(res.headers.len(), 1, "the type is not a second header");
+        res.remove_header("Content-Type");
+        assert_eq!(res.header("content-type"), None);
     }
 
     #[test]

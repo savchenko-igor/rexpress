@@ -5,7 +5,7 @@ use std::{
 
 use super::{
     path,
-    request::{Request, Version},
+    request::{Params, Request, Version},
 };
 use crate::session::CookieUpdate;
 
@@ -264,6 +264,7 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
         version,
         headers,
         body: Vec::new(),
+        params: Params::default(),
         locals: HashMap::new(),
         sessions: None,
         session: None,

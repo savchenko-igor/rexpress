@@ -2,6 +2,7 @@ mod connection;
 mod listener;
 mod negotiate;
 mod router;
+mod routes;
 mod signal;
 mod static_files;
 mod worker;
@@ -24,11 +25,13 @@ use std::{
 use mio::{Interest, Poll, Token, Waker};
 
 use crate::{
+    error::{ErrorHandler, HttpError, IntoResult, default_error_handler},
     http::{Request, Response},
     middleware::{Middleware, Next},
     session::{CookieUpdate, SESSION_COOKIE, SessionStore, Sessions},
     websocket::{self, Event, WebSocket},
 };
+use routes::Routes;
 use worker::Worker;
 
 const STATIC_URL_PREFIX: &str = "/static/";
@@ -52,9 +55,7 @@ const SERVER_NAME: &str = "rexpress";
 const BUSY_RESPONSE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n";
 
-type Handler = Box<dyn Fn(&mut Request, &mut Response) + Send + Sync>;
-
-type Routes = HashMap<String, HashMap<String, Handler>>;
+type Handler = Box<dyn Fn(&mut Request, &mut Response) -> crate::Result + Send + Sync>;
 
 type WorkerHook = Box<dyn Fn(usize) + Send + Sync>;
 
@@ -89,7 +90,6 @@ enum Flow {
 
 struct Shared {
     config: Config,
-    statuses: HashMap<u16, &'static str>,
     routes: Routes,
     websockets: HashMap<String, websocket::Handler>,
     middleware: Vec<Middleware>,
@@ -100,6 +100,7 @@ struct Shared {
     outboxes: Vec<Mutex<Vec<Outgoing>>>,
     wakers: Vec<Waker>,
     worker_start: Option<WorkerHook>,
+    on_error: Box<ErrorHandler>,
 }
 
 struct Outgoing {
@@ -123,13 +124,13 @@ pub struct HttpServer {
     addr: SocketAddr,
     workers: usize,
     config: Config,
-    statuses: HashMap<u16, &'static str>,
     routes: Routes,
     websockets: HashMap<String, websocket::Handler>,
     middleware: Vec<Middleware>,
     static_dir: Option<PathBuf>,
     sessions: Option<Sessions>,
     worker_start: Option<WorkerHook>,
+    on_error: Box<ErrorHandler>,
 }
 
 impl HttpServer {
@@ -138,39 +139,17 @@ impl HttpServer {
             .parse()
             .unwrap_or_else(|e| panic!("invalid listen address {addr:?}: {e}"));
 
-        let statuses = HashMap::from([
-            (100, "Continue"),
-            (200, "OK"),
-            (204, "No Content"),
-            (206, "Partial Content"),
-            (303, "See Other"),
-            (304, "Not Modified"),
-            (400, "Bad Request"),
-            (401, "Unauthorized"),
-            (404, "Not Found"),
-            (405, "Method Not Allowed"),
-            (408, "Request Timeout"),
-            (413, "Payload Too Large"),
-            (416, "Range Not Satisfiable"),
-            (417, "Expectation Failed"),
-            (431, "Request Header Fields Too Large"),
-            (500, "Internal Server Error"),
-            (501, "Not Implemented"),
-            (503, "Service Unavailable"),
-            (505, "HTTP Version Not Supported"),
-        ]);
-
         Self {
             addr,
             workers: 1,
             config: Config::default(),
-            statuses,
-            routes: HashMap::new(),
+            routes: Routes::default(),
             websockets: HashMap::new(),
             middleware: Vec::new(),
             static_dir: None,
             sessions: None,
             worker_start: None,
+            on_error: Box::new(default_error_handler),
         }
     }
 
@@ -217,21 +196,43 @@ impl HttpServer {
         self.worker_start = Some(Box::new(hook));
     }
 
-    pub fn use_middleware<F>(&mut self, prefix: &str, middleware: F)
+    pub fn use_middleware<F, R>(&mut self, prefix: &str, middleware: F)
     where
-        F: Fn(&mut Request, &mut Response, Next<'_>) + Send + Sync + 'static,
+        F: Fn(&mut Request, &mut Response, Next<'_>) -> R + Send + Sync + 'static,
+        R: IntoResult,
     {
-        self.middleware.push(Middleware::new(prefix, Box::new(middleware)));
+        let run = Box::new(move |req: &mut Request, res: &mut Response, next: Next<'_>| {
+            middleware(req, res, next).into_result()
+        });
+        self.middleware.push(Middleware::new(prefix, run));
     }
 
-    pub fn register_handler<F>(&mut self, method: &str, path: &str, handler: F)
+    pub fn register_handler<F, R>(&mut self, method: &str, path: &str, handler: F) -> &mut Self
     where
-        F: Fn(&mut Request, &mut Response) + Send + Sync + 'static,
+        F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
+        R: IntoResult,
     {
-        self.routes
-            .entry(path.to_owned())
-            .or_default()
-            .insert(method.to_owned(), Box::new(handler));
+        self.add(path, Some(method), handler)
+    }
+
+    pub fn route(&mut self, path: &str) -> Route<'_> {
+        Route { server: self, path: path.to_owned() }
+    }
+
+    pub fn on_error<F>(&mut self, handler: F)
+    where
+        F: Fn(&HttpError, &mut Request, &mut Response) + Send + Sync + 'static,
+    {
+        self.on_error = Box::new(handler);
+    }
+
+    fn add<F, R>(&mut self, path: &str, method: Option<&str>, handler: F) -> &mut Self
+    where
+        F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
+        R: IntoResult,
+    {
+        self.routes.add(path, method, Box::new(move |req, res| handler(req, res).into_result()));
+        self
     }
 
     pub fn register_websocket<F>(&mut self, path: &str, handler: F)
@@ -258,7 +259,6 @@ impl HttpServer {
     fn into_shared(self, wakers: Vec<Waker>) -> Shared {
         Shared {
             config: self.config,
-            statuses: self.statuses,
             routes: self.routes,
             websockets: self.websockets,
             middleware: self.middleware,
@@ -269,7 +269,16 @@ impl HttpServer {
             outboxes: wakers.iter().map(|_| Mutex::default()).collect(),
             wakers,
             worker_start: self.worker_start,
+            on_error: self.on_error,
         }
+    }
+
+    pub(crate) fn into_pipeline(self) -> Pipeline {
+        let shared = self.into_shared(Vec::new());
+        if let Some(hook) = &shared.worker_start {
+            hook(0);
+        }
+        Pipeline { shared }
     }
 
     pub fn handle_incoming_connections(self) {
@@ -330,16 +339,78 @@ impl HttpServer {
     }
 }
 
+pub struct Route<'a> {
+    server: &'a mut HttpServer,
+    path: String,
+}
+
+macro_rules! method_shorthands {
+    ($($(#[$doc:meta])* $name:ident => $method:expr;)*) => {
+        impl HttpServer {
+            $(
+                $(#[$doc])*
+                pub fn $name<F, R>(&mut self, path: &str, handler: F) -> &mut Self
+                where
+                    F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
+                    R: IntoResult,
+                {
+                    self.add(path, $method, handler)
+                }
+            )*
+        }
+
+        impl Route<'_> {
+            $(
+                $(#[$doc])*
+                pub fn $name<F, R>(self, handler: F) -> Self
+                where
+                    F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
+                    R: IntoResult,
+                {
+                    self.server.add(&self.path, $method, handler);
+                    self
+                }
+            )*
+        }
+    };
+}
+
+method_shorthands! {
+    get => Some("GET");
+    post => Some("POST");
+    put => Some("PUT");
+    patch => Some("PATCH");
+    delete => Some("DELETE");
+    head => Some("HEAD");
+    options => Some("OPTIONS");
+    all => None;
+}
+
+pub(crate) struct Pipeline {
+    shared: Shared,
+}
+
+impl Pipeline {
+    pub(crate) fn dispatch(&self, request: Request) -> Response {
+        self.shared.dispatch(0, request)
+    }
+
+    pub(crate) fn max_body_size(&self) -> usize {
+        MAX_BODY_SIZE
+    }
+}
+
 fn respond(
     middleware: &[Middleware],
     request: &mut Request,
     sessions: Option<&Arc<Sessions>>,
     terminal: &dyn Fn(&mut Request, &mut Response),
+    on_error: &ErrorHandler,
 ) -> Response {
     request.sessions = sessions.cloned();
 
     let mut response = Response::new();
-    let chain = AssertUnwindSafe(|| Next::new(middleware, terminal).run(request, &mut response));
+    let chain = AssertUnwindSafe(|| Next::new(middleware, terminal, on_error).run(request, &mut response));
     if panic::catch_unwind(chain).is_err() {
         eprintln!("{} {} panicked -> 500", request.method, request.path);
         response = Response::with_json(500, r#"{"error":"internal server error"}"#);
@@ -374,6 +445,10 @@ fn allow_header<'a>(methods: impl Iterator<Item = &'a str>) -> String {
 
 fn method_not_allowed(allow: String) -> Response {
     Response::with_text(405, "Method Not Allowed").with_header("Allow", allow)
+}
+
+fn allowed(allow: String) -> Response {
+    Response::with_status(204).with_header("Allow", allow)
 }
 
 fn not_found(static_dir: Option<&Path>) -> Response {
@@ -457,8 +532,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Log::default()));
         let store = Recorder { log: Arc::clone(&log), stored, fail_on };
         let sessions = Arc::new(Sessions { store: Box::new(store), ttl_secs: 100 });
-        let handler: Handler = Box::new(handler);
-        let response = respond(&[], &mut request, Some(&sessions), &handler);
+        let response = respond(&[], &mut request, Some(&sessions), &handler, &default_error_handler);
         let log = mem::take(&mut *log.lock().unwrap());
         (response, log)
     }
@@ -577,10 +651,10 @@ mod tests {
     #[test]
     fn session_without_enable_sessions_is_an_error() {
         let mut request = request(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n");
-        let handler: Handler = Box::new(|req, res| match req.session() {
+        let handler = |req: &mut Request, res: &mut Response| match req.session() {
             Ok(_) => res.text("session"),
             Err(e) => res.status(418).text(e.to_string()),
-        });
-        assert_eq!(respond(&[], &mut request, None, &handler).status, 418);
+        };
+        assert_eq!(respond(&[], &mut request, None, &handler, &default_error_handler).status, 418);
     }
 }

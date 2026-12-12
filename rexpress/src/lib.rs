@@ -1,14 +1,17 @@
+mod error;
 mod gzip;
 pub mod http;
 pub mod json;
 mod middleware;
 mod server;
 pub mod session;
+pub mod testing;
 pub mod websocket;
 
+pub use error::{HttpError, IntoResult, Result};
 pub use http::{Request, Response, SendBody, html_escape};
 pub use middleware::Next;
-pub use server::HttpServer;
+pub use server::{HttpServer, Route};
 pub use session::{MemorySessionStore, Session, SessionHandle, SessionStore, SessionValues, StoreError};
 pub use websocket::WebSocket;
 

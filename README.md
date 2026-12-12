@@ -8,7 +8,8 @@ The HTTP parser, gzip, JSON and sessions are part of the library.
 
 - **Node.js-style handlers.** A route is a closure that gets the request and the response,
   `|req, res|`, like `(req, res) => ...` in Express. The response sends text, HTML, JSON, a
-  buffer, a byte array, a file by its path or a stream.
+  buffer, a byte array, a file by its path or a stream. A handler that can fail returns
+  `rexpress::Result` and uses `?`.
 - **Monolithic build.** Your handlers and the server with HTTP, WebSocket, static file serving,
   gzip, sessions and JSON compile into one native binary, and the library's only direct
   dependencies are mio and tungstenite, with no async runtime. Static files and the frontend bundle stay on disk and are read from the directory you
@@ -18,7 +19,11 @@ The HTTP parser, gzip, JSON and sessions are part of the library.
 
 | Express (Node.js) | rexpress |
 |---|---|
-| `app.get("/", (req, res) => res.send("Hi"))` | `server.register_handler("GET", "/", \|_req, res\| res.send("Hi"))` |
+| `app.get("/", (req, res) => res.send("Hi"))` | `server.get("/", \|_req, res\| res.send("Hi"))` |
+| `app.route("/users").get(list).post(create)` | `server.route("/users").get(list).post(create)` |
+| `app.get("/users/:id", ...)` with `req.params.id` | `server.get("/users/:id", ...)` with `req.params["id"]` |
+| `throw createError(404, "no such todo")` with `http-errors` | `return Err(HttpError::not_found("no such todo"))` |
+| error middleware `app.use((err, req, res, next) => ...)` | `server.on_error(\|err, req, res\| ...)` |
 | `res.status(201).json(body)` | `res.status(201).json(body)` |
 | `res.sendFile(path)` | `res.send_file(path)` |
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
@@ -26,6 +31,7 @@ The HTTP parser, gzip, JSON and sessions are part of the library.
 | `req.session` with `express-session` | `req.session()` after `server.enable_sessions(MemorySessionStore::new(), ttl_secs)` |
 | `cluster` module, one process per core | `server.set_workers(HttpServer::available_cores())`, one thread per core |
 | `app.listen(8080)` | `HttpServer::new("0.0.0.0:8080")`, then `server.handle_incoming_connections()` |
+| supertest: `request(app).get("/").expect(200)` | `TestClient::new(app()).get("/").send().expect_status(200)`, see [Testing your app](#testing-your-app) |
 
 Handlers are synchronous: a handler fills in `res` and returns, and then rexpress sends the
 response.
@@ -36,11 +42,16 @@ response.
   `SO_REUSEPORT` socket
 - Keep-alive, pipelining, chunked bodies in both directions, streaming responses
 - Static files with `Content-Type`, `ETag` / `304`, single-range `Range` requests and gzip
+- Express-style routing: `server.get`, `server.post`, ..., `server.all` and `server.route`,
+  with parameters `/users/:id` and wildcards `/files/*path`
 - Express-style middleware by path prefix
+- Handlers and middleware that return `rexpress::Result`, and `HttpError` for answers such as
+  `404`
 - WebSocket on the same port, with broadcast to every connected client across all workers
 - Server-side sessions in memory or in your own storage
 - Slowloris timeouts, a connection limit, graceful shutdown on Ctrl+C and SIGTERM
 - A per-worker startup hook for thread-local resources such as a warm V8 isolate
+- A test client that sends requests into the app in-process, like supertest
 
 ## Quick start
 
@@ -55,7 +66,7 @@ use rexpress::HttpServer;
 fn main() {
     let mut server = HttpServer::new("127.0.0.1:8080");
     server.set_workers(HttpServer::available_cores());
-    server.register_handler("GET", "/", |_req, res| res.text("Hello, world!"));
+    server.get("/", |_req, res| res.text("Hello, world!"));
     server.handle_incoming_connections();
 }
 ```
@@ -79,6 +90,9 @@ cargo run -p basic
 cargo run -p auth-middleware
 cargo run -p websocket-chat
 ```
+
+Each example has tests that send requests to the app with the test client, without a port:
+`cargo test -p basic`. See [Testing your app](#testing-your-app).
 
 The React example needs its frontend built first:
 
@@ -105,22 +119,72 @@ The first build of `react-ssr` downloads a prebuilt V8 library.
 ## Routing
 
 ```rust
-server.register_handler("GET", "/hello", |_req, res| res.text("Hello!"));
+server.get("/hello", |_req, res| res.text("Hello!"));
+server.post("/api/login", login);                         // a function
+server.route("/users").get(list_users).post(create_user); // several methods on one path
+server.all("/api/echo", echo);                            // any method
+server.register_handler("PROPFIND", "/dav", dav);         // a method without a shorthand
+server.get("/users/:id", show_user);                      // a parameter: req.params["id"]
 ```
 
-- A route is an exact path: `/users` matches `/users` and `/users?page=2`. The query string
-  is in `req.query` (the raw text after `?`).
+- `get`, `post`, `put`, `patch`, `delete`, `head`, `options` and `all` have the names of their
+  Express counterparts. `register_handler` takes any other method.
+- A handler returns nothing, or `rexpress::Result` to use `?`; see [Errors](#errors).
+- A route matches the path with or without a trailing slash: `/users` and `/users/` are one
+  route. The query string is not part of the path: `/users?page=2` matches `/users`, and the
+  query is in `req.query` (the raw text after `?`).
 - `req.path` is decoded and normalized before middleware and routing: `%xx` escapes are
   decoded and repeated slashes are collapsed, so `/a%20b` is `/a b` and `//a//b` is `/a/b`. A
   path with a `.` or `..` segment, an encoded `/`, a backslash, a NUL byte, a broken escape or
   invalid UTF-8 gets `400`.
-- `HEAD` is served by the `GET` handler without a body. `OPTIONS` is answered by rexpress
-  itself with `204` and an `Allow` header listing the methods of the path, or `404` for an
-  unknown path; handlers are not called for `OPTIONS`.
-- A known path with an unregistered method gets `405` with an `Allow` header. An unknown path
-  gets `404`, using `404.html` from the static directory if there is one.
-- If a handler panics, the client gets a `500` JSON response instead of what the handler put
-  into `res`; the server keeps running.
+- A handler for one method wins over `all` on the same path.
+- `HEAD` is served by the `GET` handler without a body, unless the path has a `head` handler.
+- `OPTIONS` goes to the `options` or `all` handler of the path, as in Express. Without one,
+  rexpress answers with `204` and an `Allow` header listing the methods of the routes that
+  match the path, or with `404` for an unknown path.
+- A path that routes match, but not with this method, gets `405` with an `Allow` header. An
+  unknown path gets `404`, using `404.html` from the static directory if there is one.
+- Routes are case-sensitive: `/Users` does not match `/users`. Express ignores case by default.
+
+### Route parameters
+
+A segment that starts with `:` is a parameter and takes one segment of the path. A last segment
+that starts with `*` is a wildcard and takes the rest of the path:
+
+```rust
+server.get("/users/:id/posts/:post", |req, res| {
+    res.text(format!("post {} of user {}", req.params["post"], req.params["id"]));
+});
+server.get("/docs/*page", |req, res| {
+    res.text(format!("page {}", req.params["page"])); // /docs/guide/install: "guide/install"
+});
+```
+
+- `req.params["id"]` is a `String`, decoded like `req.path`, and `req.params.get("id")` is an
+  `Option<&str>`. A name that the route does not have panics, and the client gets `500`.
+- Values are text. Parse them with your own answer for a bad one:
+
+  ```rust
+  let id: u32 = req.params["id"].parse().map_err(|_| HttpError::not_found("no such user"))?;
+  ```
+
+- The most specific route wins, segment by segment from the left: fixed text, then a
+  parameter, then a wildcard. So `/users/me` takes `GET /users/me` before `/users/:id` does,
+  whatever the order of registration. In Express the order decides, and `/users/:id` registered
+  first takes `/users/me` too.
+- A route that matches the path but has no handler for the method leaves the request to the
+  next route: with `GET /users/me` and `DELETE /users/:id`, `DELETE /users/me` goes to
+  `/users/:id`, as in Express.
+- A wildcard takes one segment or more: `/files/*path` does not match `/files`, and `/*path`
+  matches every path except `/`.
+- With a static directory, only routes without parameters go before the files under `/static/`,
+  so a catch-all such as `/*path` does not hide them.
+- Middleware runs before routing, so `req.params` is empty there.
+- A malformed route panics when it is added, and the message says why: `/users/:id?` (there are
+  no optional parameters), `/:file.:ext` (a parameter takes a whole segment), `/files/*path/edit`
+  (a wildcard is the last segment).
+
+### Shared state
 
 Handlers are shared by all worker threads, so shared state goes into `Arc`, atomics or a `Mutex`:
 
@@ -131,7 +195,7 @@ use std::sync::{
 };
 
 let hits = Arc::new(AtomicU64::new(0));
-server.register_handler("GET", "/hits", move |_req, res| {
+server.get("/hits", move |_req, res| {
     let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
     res.json(format!(r#"{{"hits":{n}}}"#));
 });
@@ -142,6 +206,7 @@ server.register_handler("GET", "/hits", move |_req, res| {
 | Field or method | Description |
 |---|---|
 | `req.method`, `req.path`, `req.query` | Parts of the request line |
+| `req.params["id"]`, `req.params.get("id")` | Values of the route's parameters, like `req.params.id` in Express; see [Route parameters](#route-parameters) |
 | `req.body`, `req.body_str()` | Body as bytes, or as text (invalid UTF-8 is replaced) |
 | `req.header("content-type")` | Header value; the name is case-insensitive |
 | `req.cookie("name")` | Cookie value |
@@ -152,14 +217,13 @@ server.register_handler("GET", "/hits", move |_req, res| {
 | `req.worker()` | Index of the worker thread that handles the request |
 
 ```rust
-use rexpress::json;
+use rexpress::{HttpError, json};
 
-server.register_handler("POST", "/api/hello", |req, res| match json::parse(&req.body_str()) {
-    Ok(body) => {
-        let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("stranger");
-        res.json(format!(r#"{{"hello":"{}"}}"#, json::escape(name)));
-    }
-    Err(e) => res.status(400).json(format!(r#"{{"error":"{}"}}"#, json::escape(&e))),
+server.post("/api/hello", |req, res| {
+    let body = json::parse(&req.body_str()).map_err(HttpError::bad_request)?;
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("stranger");
+    res.json(format!(r#"{{"hello":"{}"}}"#, json::escape(name)));
+    Ok(())
 });
 ```
 
@@ -185,19 +249,19 @@ rexpress sets `Date`, `Server`, `Connection` (with `Keep-Alive`) and `Content-Le
 `Transfer-Encoding` itself, so these are not set as headers.
 
 ```rust
-server.register_handler("GET", "/old", |_req, res| res.redirect("/new"));
+server.get("/old", |_req, res| res.redirect("/new"));
 
-server.register_handler("GET", "/users.csv", |_req, res| {
+server.get("/users.csv", |_req, res| {
     res.content_type("text/csv; charset=utf-8")
         .set_header("Content-Disposition", "attachment; filename=\"users.csv\"")
         .send("id,name\n1,alice\n2,bob\n");
 });
 
-server.register_handler("GET", "/buffer", |_req, res| res.send(vec![0u8, 1, 2, 3]));
+server.get("/buffer", |_req, res| res.send(vec![0u8, 1, 2, 3]));
 
-server.register_handler("GET", "/array", |_req, res| res.send(b"raw bytes"));
+server.get("/array", |_req, res| res.send(b"raw bytes"));
 
-server.register_handler("GET", "/report", |_req, res| {
+server.get("/report", |_req, res| {
     if let Err(e) = res.send_file("reports/latest.pdf") {
         res.status(404).text(format!("No report: {e}"));
     }
@@ -208,7 +272,7 @@ A streamed body is produced while the client reads it and is sent with chunked e
 HTTP/1.1:
 
 ```rust
-server.register_handler("GET", "/numbers", |_req, res| {
+server.get("/numbers", |_req, res| {
     let lines = (1..=10_000).map(|n| format!("{{\"n\":{n}}}\n"));
     res.content_type("application/x-ndjson").stream(lines);
 });
@@ -244,7 +308,7 @@ fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {
 
 server.use_middleware("/account", require_login);
 
-server.register_handler("GET", "/account/index", |req, res| {
+server.get("/account/index", |req, res| {
     let login = req.locals.get("login").cloned().unwrap_or_default();
     res.text(format!("Hello, {login}"));
 });
@@ -273,11 +337,79 @@ server.use_middleware("/", |req, res, next| {
 ```
 
 - Headers that a middleware sets before `next.run` stay on the response, including on the
-  `404` and `405` responses of rexpress. A panic in a middleware gives a `500` response, like a
-  panic in a handler.
-- [`examples/auth-middleware`](examples/auth-middleware/src/main.rs) is a complete example: a
+  `404` and `405` responses of rexpress and on error answers.
+- A middleware returns nothing, or `rexpress::Result` like a handler.
+  `return Err(HttpError::unauthorized("log in first"))` ends the request with that error.
+- An error or a panic in a middleware or a handler is answered right where it happens, as
+  described in [Errors](#errors). The middleware around it goes on after `next.run`, with the
+  error status in `res`, so the middleware above that prints each request prints `401` or `500`.
+- [`examples/auth-middleware`](examples/auth-middleware/src/lib.rs) is a complete example: a
   middleware on `/account` lets `/account/login` through, sends other pages to the login form
   and answers `401` to API calls, and the handlers use the login it puts into `req.locals`.
+
+## Errors
+
+A handler that can fail returns `rexpress::Result`, which is `Result<(), HttpError>`, and uses
+`?`. For a failure that the client should hear about, it returns an `HttpError` with a status:
+
+```rust
+use std::fs;
+use rexpress::{HttpError, Request, Response};
+
+fn report(req: &mut Request, res: &mut Response) -> rexpress::Result {
+    let Some(name) = req.query_param("name") else {
+        return Err(HttpError::bad_request("name is missing"));
+    };
+    if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(HttpError::not_found("no such report"));
+    }
+    let text = fs::read_to_string(format!("reports/{name}.txt"))?;
+    res.text(text);
+    Ok(())
+}
+
+server.get("/report", report);
+```
+
+- The client gets the status of an `HttpError` and its message as JSON:
+  `{"error":"name is missing"}` with `400`. `bad_request`, `unauthorized`, `forbidden`,
+  `not_found`, `conflict` and `unprocessable` give `400`, `401`, `403`, `404`, `409` and `422`;
+  `HttpError::new(503, "try again later")` gives any status.
+- `?` turns any other error, here an `io::Error` from `read_to_string`, into a `500`. The
+  client gets `{"error":"internal server error"}`, and the server prints the method, the path
+  and the error itself to stderr, its console:
+  `GET /report -> 500: No such file or directory (os error 2)`. The client does not see this.
+- A panic in a handler or a middleware is a `500` error too, and the worker keeps running.
+- Only errors with a `5xx` status are printed; `4xx` errors are not.
+- Headers set before the error stay on the answer.
+- In a closure `?` works the same way, and the closure ends with `Ok(())`:
+
+  ```rust
+  server.get("/double", |req, res| {
+      let n: u64 = req.query_param("n").unwrap_or_default().parse()?;
+      res.text((n * 2).to_string());
+      Ok(())
+  });
+  ```
+
+`server.on_error` builds the error answers in its own way, like error middleware
+`(err, req, res, next)` in Express. A panic comes to it as a `500` error:
+
+```rust
+use rexpress::html_escape;
+
+server.on_error(|err, req, res| {
+    if err.status() >= 500 {
+        eprintln!("{} {} -> {}: {err}", req.method, req.path, err.status());
+    }
+    res.status(err.status()).html(format!("<h1>{}</h1>", html_escape(err.message())));
+});
+```
+
+- `err.status()` and `err.message()` are what the client may see: for an error from `?`, they
+  are `500` and `internal server error`. `err` itself prints the original error, and
+  `err.cause()` returns it, for example for `downcast_ref::<io::Error>()`.
+- If `on_error` panics, the client gets the plain `500` JSON answer.
 
 ## WebSocket
 
@@ -354,7 +486,7 @@ server.register_websocket("/ws", |ws, event| {
   for the clients to answer, no longer than the shutdown timeout.
 - The closure runs on the worker's event loop like an HTTP handler; a panic in it closes the
   connection with code `1011`.
-- [`examples/websocket-chat`](examples/websocket-chat/src/main.rs) is a complete chat with a
+- [`examples/websocket-chat`](examples/websocket-chat/src/lib.rs) is a complete chat with a
   browser page.
 
 ## JSON
@@ -371,7 +503,7 @@ server.register_websocket("/ws", |ws, event| {
 use std::collections::BTreeMap;
 use rexpress::json::Value;
 
-server.register_handler("GET", "/api/items", |_req, res| {
+server.get("/api/items", |_req, res| {
     let body = Value::Object(BTreeMap::from([
         ("ok".to_owned(), Value::Bool(true)),
         ("items".to_owned(), Value::Array(vec![Value::Number(1.0), Value::Number(2.0)])),
@@ -407,9 +539,10 @@ with `fs.readFileSync` in Node.js, or compiled into the binary with `include_str
 use std::fs;
 use rexpress::html_escape;
 
-server.register_handler("GET", "/hello", |_req, res| match fs::read_to_string("templates/hello.html") {
-    Ok(page) => res.html(page.replace("{{name}}", &html_escape("world"))),
-    Err(e) => res.status(500).text(format!("Template is missing: {e}")),
+server.get("/hello", |_req, res| {
+    let page = fs::read_to_string("templates/hello.html")?;
+    res.html(page.replace("{{name}}", &html_escape("world")));
+    Ok(())
 });
 ```
 
@@ -420,23 +553,17 @@ use rexpress::MemorySessionStore;
 
 server.enable_sessions(MemorySessionStore::new(), 30 * 60);
 
-server.register_handler("POST", "/settings", |req, res| {
-    let mut session = match req.session() {
-        Ok(session) => session,
-        Err(e) => return res.status(500).text(format!("Session store error: {e}")),
-    };
-    match session.set([("theme", "dark"), ("lang", "en")]) {
-        Ok(()) => res.text("Settings saved"),
-        Err(e) => res.status(500).text(format!("Settings were not saved: {e}")),
-    }
+server.post("/settings", |req, res| {
+    req.session()?.set([("theme", "dark"), ("lang", "en")])?;
+    res.text("Settings saved");
+    Ok(())
 });
 
-server.register_handler("GET", "/settings", |req, res| match req.existing_session() {
-    Ok(session) => {
-        let theme = session.as_ref().and_then(|s| s.get("theme")).unwrap_or("light");
-        res.text(format!("Theme: {theme}"));
-    }
-    Err(e) => res.status(500).text(format!("Session store error: {e}")),
+server.get("/settings", |req, res| {
+    let session = req.existing_session()?;
+    let theme = session.as_ref().and_then(|s| s.get("theme")).unwrap_or("light");
+    res.text(format!("Theme: {theme}"));
+    Ok(())
 });
 ```
 
@@ -570,18 +697,120 @@ The request line and headers are limited to 8 KiB (`431`), and the body to 1 MiB
 `Content-Length` or chunked encoding (`413`). Raw input buffered for one connection is limited
 to 2 MiB; above that the connection is closed.
 
+## Testing your app
+
+`rexpress::testing` sends requests into your app in-process, like
+[supertest](https://www.npmjs.com/package/supertest) for Express. It opens no port and starts no
+thread, so tests run in parallel and each request takes microseconds. A request goes through the
+same parser, middleware, routes, sessions, static files and gzip as a request from the network.
+
+Build the app in a function in `src/lib.rs`, the way an Express app is exported from `app.js`.
+`src/main.rs` then starts it, and tests in `tests/` pass it to the client:
+
+```rust
+// src/lib.rs
+pub fn app(store: impl SessionStore + 'static) -> HttpServer {
+    let mut server = HttpServer::new("127.0.0.1:7878");
+    server.enable_sessions(store, 30 * 60);
+    server.post("/api/login", login);
+    server.get("/api/me", me);
+    server
+}
+
+// src/main.rs
+fn main() {
+    let mut server = my_app::app(JsonFileSessionStore::new("sessions").unwrap());
+    server.set_workers(HttpServer::available_cores());
+    server.handle_incoming_connections();
+}
+
+// tests/api.rs
+use rexpress::{MemorySessionStore, testing::TestClient};
+
+#[test]
+fn login_me_logout() {
+    let client = TestClient::new(my_app::app(MemorySessionStore::new()));
+    let browser = client.agent(); // keeps cookies between requests, like one browser
+
+    browser.post("/api/login").body("alice").send().expect_status(200);
+
+    let me = browser.get("/api/me").send();
+    me.expect_status(200).expect_header("content-type", "application/json");
+    assert_eq!(me.json().get("user").and_then(|v| v.as_str()), Some("alice"));
+
+    browser.post("/api/logout").send().expect_status(200);
+    browser.get("/api/me").send().expect_status(401);
+}
+```
+
+| supertest | rexpress |
+|---|---|
+| `request(app)` | `TestClient::new(app())` |
+| `request.agent(app)` | `client.agent()`: keeps cookies between requests; two agents are two browsers |
+| `.get(path)`, `.post(path)`, `.put`, `.patch`, `.delete`, `.head`, `.options` | The same names; `.request("PROPFIND", path)` for other methods |
+| `.set("Accept", "text/html")` | `.header("Accept", "text/html")` |
+| `.set("Cookie", "theme=dark")` | `.cookie("theme", "dark")` |
+| `.send({ name: "alice" })` | `.json_text(r#"{"name":"alice"}"#)` |
+| `.type("form").send({ name: "alice" })` | `.form([("name", "alice")])` |
+| `.send("raw text")` | `.body("raw text")` |
+| `.expect(200)` | `.send().expect_status(200)` |
+| `.expect("Content-Type", "application/json")` | `.expect_header("content-type", "application/json")` |
+| `res.status`, `res.headers`, `res.text`, `res.body` | `res.status()`, `res.header(name)`, `res.headers()`, `res.text()`, `res.json()`, `res.body()` |
+
+- In supertest `.send(body)` sets the body. Here `.send()` sends the request.
+- A failed `expect_status` or `expect_header` shows the request, the status and the start of the
+  body, and points at the line of the test:
+
+  ```
+  GET /api/me: expected status 200, got 401
+  body: {"error":"not logged in"}
+  ```
+
+- `res.cookie("SID")` reads a cookie that the response sets, and `agent.cookie("SID")` a cookie
+  that the agent keeps. `Max-Age=0` or a past `Expires` removes a kept cookie.
+- The client sends no `Accept-Encoding`, so bodies come uncompressed. A test of gzip sets the
+  header itself.
+- `HEAD` answers and `1xx`, `204` and `304` answers have no body, as on the network. The transport
+  headers `Date`, `Server`, `Connection`, `Content-Length` and `Transfer-Encoding` are not there.
+- `on_worker_start` runs once, as worker 0, when the client is created.
+- Not covered: a WebSocket conversation (only the answer to the handshake), timeouts and
+  keep-alive.
+
+The tests of the examples:
+
+- [examples/basic/tests/api.rs](examples/basic/tests/api.rs): the JSON API, pages, static files,
+  gzip, login and logout.
+- [examples/auth-middleware/tests/login.rs](examples/auth-middleware/tests/login.rs): the
+  middleware that sends visitors to the login form, login through the form, the `next` parameter
+  that never leads to another site, the name change over JSON, escaping and logout.
+- [examples/websocket-chat/tests/chat.rs](examples/websocket-chat/tests/chat.rs): the page and the
+  answer to the WebSocket handshake.
+- [examples/react-ssr/tests/ssr.rs](examples/react-ssr/tests/ssr.rs): the page that React renders
+  in V8, and the visit counter. On recent Intel and AMD CPUs, V8 runs only in the thread that set
+  it up and in threads started from it afterwards. The test harness starts its threads earlier,
+  so the tests set V8 up with `init_v8_for_tests`, which turns this guard off.
+
+[rexpress/tests/testing.rs](rexpress/tests/testing.rs) shows the rest of the client: forms,
+cookies, `HEAD`, the request limits, `Range`, streams and failure messages.
+
 ## Project layout
 
 ```
-rexpress/            the server library
-examples/basic/       pages, JSON API, sessions in JSON files
-examples/react-ssr/   React SSR in V8, sessions in memory
+rexpress/                  the server library
+examples/basic/            pages, JSON API, sessions in JSON files
+examples/react-ssr/        React SSR in V8, sessions in memory
 examples/auth-middleware/  middleware with a login form, sessions in memory
 examples/websocket-chat/   chat over WebSocket with a browser page
 ```
+
+In each example `src/lib.rs` builds the app, `src/main.rs` starts it, and `tests/` tests it.
 
 ## Tests
 
 ```sh
 cargo test --workspace
 ```
+
+Each example has its own tests of the app over HTTP, for example `cargo test -p basic`. The
+`react-ssr` tests need the frontend built (see [Examples](#examples)); without it they pass with a
+note.

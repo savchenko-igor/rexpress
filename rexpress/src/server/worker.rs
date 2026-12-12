@@ -339,7 +339,7 @@ impl Worker {
                 Parse::Error(status) => {
                     conn.reset_request();
                     conn.close_after_write = true;
-                    let response = Response::with_text(status, self.reason(status));
+                    let response = Response::with_text(status, http::reason_phrase(status));
                     self.queue_response(conn, response, false, false, Version::Http11, false);
                 }
                 Parse::Complete(request, consumed) => {
@@ -358,7 +358,7 @@ impl Worker {
                     let upgrade = match response.upgrade.take() {
                         Some(upgrade) if response.status == 101 && self.shutdown_deadline.is_none() => Some(upgrade),
                         Some(_) if response.status == 101 => {
-                            response = Response::with_text(503, self.reason(503));
+                            response = Response::with_text(503, http::reason_phrase(503));
                             None
                         }
                         _ => None,
@@ -451,7 +451,7 @@ impl Worker {
         if conn.request_started.is_some() {
             conn.reset_request();
             conn.close_after_write = true;
-            let response = Response::with_text(408, self.reason(408));
+            let response = Response::with_text(408, http::reason_phrase(408));
             self.queue_response(conn, response, false, false, Version::Http11, false);
             return self.drive(conn);
         }
@@ -469,7 +469,7 @@ impl Worker {
     ) {
         let Response { status, content_type, headers, body, .. } = response;
 
-        let bodyless = status < 200 || status == 204 || status == 304;
+        let bodyless = !http::has_body(status);
         let framing = if bodyless {
             Framing::None
         } else {
@@ -490,7 +490,7 @@ impl Worker {
         let _ = write!(
             head,
             "HTTP/1.1 {status} {}\r\nDate: {}\r\nServer: {SERVER_NAME}\r\n",
-            self.reason(status),
+            http::reason_phrase(status),
             self.http_date()
         );
         if let (Some(content_type), false) = (content_type, bodyless) {
@@ -515,7 +515,7 @@ impl Worker {
             head.extend_from_slice(b"Connection: close\r\n");
         }
         for (name, value) in &headers {
-            if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+            if !http::header_is_safe(name, value) {
                 self.log(&format!("dropping header {name:?} with CR/LF"));
                 continue;
             }
@@ -538,10 +538,6 @@ impl Worker {
 
         conn.responding = true;
         conn.last_write = Instant::now();
-    }
-
-    fn reason(&self, code: u16) -> &'static str {
-        self.shared.statuses.get(&code).copied().unwrap_or("Unknown")
     }
 
     fn http_date(&self) -> String {

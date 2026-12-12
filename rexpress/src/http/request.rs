@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, ops::Index, sync::Arc};
 
 use super::form;
 use crate::session::{self, CookieUpdate, SESSION_COOKIE, Session, SessionHandle, Sessions, StoreError};
@@ -16,6 +16,7 @@ pub struct Request {
     pub version: Version,
     pub(crate) headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    pub params: Params,
     pub locals: HashMap<String, String>,
     pub(crate) sessions: Option<Arc<Sessions>>,
     pub(crate) session: Option<Session>,
@@ -104,8 +105,42 @@ impl Request {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Params(Vec<(String, String)>);
+
+impl Params {
+    pub(crate) fn new(values: Vec<(String, String)>) -> Self {
+        Self(values)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|(n, _)| n == name).map(|(_, value)| value.as_str())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+}
+
+impl Index<&str> for Params {
+    type Output = String;
+
+    fn index(&self, name: &str) -> &String {
+        match self.0.iter().find(|(n, _)| n == name) {
+            Some((_, value)) => value,
+            None => {
+                let names: Vec<&str> = self.0.iter().map(|(n, _)| n.as_str()).collect();
+                panic!("no route parameter {name:?}; the route has {names:?}")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::panic;
+
+    use super::Params;
     use crate::http::{Parse, RequestParser};
 
     #[test]
@@ -120,5 +155,17 @@ mod tests {
 
         let form = req.form();
         assert_eq!((form["login"].as_str(), form["password"].as_str()), ("alice", "x&y"));
+    }
+
+    #[test]
+    fn params_are_read_by_name() {
+        let params = Params::new(vec![("user".to_owned(), "7".to_owned()), ("post".to_owned(), "a b".to_owned())]);
+        assert_eq!((params["user"].as_str(), params.get("post"), params.get("id")), ("7", Some("a b"), None));
+        assert_eq!(format!("user {}", params["user"]), "user 7");
+        assert_eq!(params.iter().collect::<Vec<_>>(), [("user", "7"), ("post", "a b")]);
+
+        let caught = panic::catch_unwind(|| params["id"].len()).unwrap_err();
+        let message = caught.downcast_ref::<String>().unwrap();
+        assert_eq!(message, r#"no route parameter "id"; the route has ["user", "post"]"#);
     }
 }

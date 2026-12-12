@@ -23,6 +23,10 @@ pub struct Response {
     pub(crate) upgrade: Option<Upgrade>,
 }
 
+pub(crate) fn header_is_safe(name: &str, value: &str) -> bool {
+    !name.contains(['\r', '\n']) && !value.contains(['\r', '\n'])
+}
+
 pub trait SendBody {
     fn into_body(self) -> (Vec<u8>, &'static str);
 }

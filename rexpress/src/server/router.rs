@@ -1,7 +1,11 @@
 use std::path::Path;
 
-use super::{STATIC_URL_PREFIX, Shared, allow_header, method_not_allowed, negotiate, not_found, respond, static_files};
+use super::{
+    STATIC_URL_PREFIX, Shared, allow_header, allowed, method_not_allowed, negotiate, not_found, respond,
+    routes::Lookup, static_files,
+};
 use crate::{
+    error::run_guarded,
     http::{Request, Response},
     websocket,
 };
@@ -13,31 +17,34 @@ impl Shared {
             self.route(req, res);
             negotiate::finalize(req, res);
         };
-        let mut response = respond(&self.middleware, &mut request, self.sessions.as_ref(), &terminal);
+        let mut response =
+            respond(&self.middleware, &mut request, self.sessions.as_ref(), &terminal, &*self.on_error);
         negotiate::finalize(&request, &mut response);
         response
     }
 
     fn route(&self, request: &mut Request, res: &mut Response) {
-        if request.method == "OPTIONS" {
-            return res.adopt(self.options(request));
-        }
-
         if let Some(handler) = self.websockets.get(request.path.as_str()) {
             return match request.method.as_str() {
                 "GET" => websocket::handshake(request, res, handler),
+                "OPTIONS" => res.adopt(allowed("GET, OPTIONS".to_owned())),
                 _ => res.adopt(method_not_allowed("GET, OPTIONS".to_owned())),
             };
         }
 
-        if let Some(methods) = self.routes.get(request.path.as_str()) {
-            let handler = methods.get(request.method.as_str()).or_else(|| {
-                if request.method == "HEAD" { methods.get("GET") } else { None }
-            });
-            let Some(handler) = handler else {
-                return res.adopt(method_not_allowed(allow_header(methods.keys().map(String::as_str))));
-            };
-            return handler(request, res);
+        let patterns = self.static_target(&request.path).is_none();
+        match self.routes.find(&request.path, &request.method, patterns) {
+            Lookup::Found(handler, params) => {
+                request.params = params;
+                return run_guarded(&*self.on_error, request, res, handler);
+            }
+            Lookup::WrongMethod(allow) if request.method == "OPTIONS" => return res.adopt(allowed(allow)),
+            Lookup::WrongMethod(allow) => return res.adopt(method_not_allowed(allow)),
+            Lookup::Missing => {}
+        }
+
+        if request.method == "OPTIONS" {
+            return res.adopt(self.options(request));
         }
 
         if let Some((dir, rest)) = self.static_target(&request.path) {
@@ -52,18 +59,13 @@ impl Shared {
 
     fn options(&self, request: &Request) -> Response {
         let allow = if request.path == "*" {
-            let all = self.routes.values().flat_map(|m| m.keys().map(String::as_str));
-            allow_header(all.chain(["GET"]))
-        } else if self.websockets.contains_key(request.path.as_str()) {
-            "GET, OPTIONS".to_owned()
-        } else if let Some(methods) = self.routes.get(request.path.as_str()) {
-            allow_header(methods.keys().map(String::as_str))
+            allow_header(self.routes.method_names().into_iter().chain(["GET"]))
         } else if self.static_target(&request.path).is_some() {
             "GET, HEAD, OPTIONS".to_owned()
         } else {
             return not_found(self.static_dir.as_deref());
         };
-        Response::with_status(204).with_header("Allow", allow)
+        allowed(allow)
     }
 
     fn static_target<'a>(&'a self, path: &'a str) -> Option<(&'a Path, &'a str)> {
@@ -99,7 +101,7 @@ mod tests {
         });
         server.use_middleware("/early", |_req, res, _next| res.text("early ".repeat(200)));
         server.use_middleware("/static/private", |_req, res, _next| res.status(403).text("forbidden"));
-        server.register_handler("GET", "/hello", |_req, res| res.text("hello"));
+        server.get("/hello", |_req, res| res.text("hello"));
         (server.into_shared(Vec::new()), seen)
     }
 
@@ -164,6 +166,26 @@ mod tests {
             assert_eq!(response.status, 403, "{path}");
         }
         assert_eq!(get(&shared, "GET /static/%2570rivate/plan.txt HTTP/1.1").status, 404);
+    }
+
+    #[test]
+    fn a_catch_all_route_does_not_hide_static_files() {
+        let mut server = HttpServer::new("127.0.0.1:0");
+        server.set_static_directory(static_fixture());
+        server.get("/*path", |req, res| res.text(format!("app {}", req.params["path"])));
+        server.get("/static/generated.js", |_req, res| res.text("generated"));
+        let shared = server.into_shared(Vec::new());
+        let text = |head: &str| match get(&shared, head).body {
+            Body::Bytes(body) => String::from_utf8(body).unwrap(),
+            _ => panic!("{head}: expected a byte body"),
+        };
+
+        let css = get(&shared, "GET /static/style.css HTTP/1.1");
+        assert_eq!((css.status, css.content_type.as_deref()), (200, Some("text/css; charset=utf-8")));
+        assert_eq!(get(&shared, "GET /static/missing.css HTTP/1.1").status, 404);
+        assert_eq!(text("GET /static/generated.js HTTP/1.1"), "generated");
+        assert_eq!(text("GET /about/team HTTP/1.1"), "app about/team");
+        assert_eq!(text("GET /static HTTP/1.1"), "app static");
     }
 
     fn websocket_server() -> Shared {

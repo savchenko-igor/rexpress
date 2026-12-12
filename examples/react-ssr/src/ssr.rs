@@ -17,12 +17,19 @@ impl Rendered {
 }
 
 pub fn init_v8() {
+    init_v8_with(v8::new_default_platform);
+}
+
+pub fn init_v8_for_tests() {
+    init_v8_with(v8::new_unprotected_default_platform);
+}
+
+fn init_v8_with(new_platform: fn(u32, bool) -> v8::UniqueRef<v8::Platform>) {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         v8::icu::set_common_data_74(deno_core_icudata::ICU_DATA).expect("cannot load ICU data");
 
-        let platform = v8::new_default_platform(0, false).make_shared();
-        v8::V8::initialize_platform(platform);
+        v8::V8::initialize_platform(new_platform(0, false).make_shared());
         v8::V8::initialize();
     });
 }

@@ -12,9 +12,10 @@ use std::{
 use mio::{Events, Interest, Poll, Token, net::TcpListener};
 
 use super::{
-    BUSY_RESPONSE, FIRST_CONNECTION_TOKEN, Flow, LISTENER, MAX_BODY_SIZE, MAX_READ_BUFFER, MAX_WEBSOCKET_BACKLOG,
-    SERVER_NAME, SESSION_CLEANUP_INTERVAL, Shared, WAKER, WEBSOCKET_PING_INTERVAL,
+    BUSY_RESPONSE, FIRST_CONNECTION_TOKEN, Flow, LISTENER, MAX_WEBSOCKET_BACKLOG, MIN_READ_BUFFER, SERVER_NAME,
+    SESSION_CLEANUP_INTERVAL, Shared, WAKER, WEBSOCKET_PING_INTERVAL,
     connection::{Connection, Flush, Permit, ReplyTo, Source},
+    max_read_buffer,
     pool::{Done, HandlerPool, Job},
     signal,
 };
@@ -335,8 +336,12 @@ impl Worker {
         if conn.websocket.is_some() {
             return Self::drive_websocket(&self.shared, conn);
         }
-        if !conn.peer_closed && Self::read_available(conn).is_err() {
-            return Flow::Close;
+        let mut full = false;
+        if !conn.peer_closed {
+            match self.read_available(conn) {
+                Ok(stopped) => full = stopped,
+                Err(()) => return Flow::Close,
+            }
         }
 
         loop {
@@ -357,7 +362,17 @@ impl Worker {
                 return Flow::Keep;
             }
 
-            match conn.parser.advance(&conn.read_buf, MAX_BODY_SIZE) {
+            let parsed = conn.parser.advance_with(&conn.read_buf, |request| self.shared.body_limit(request));
+            match parsed {
+                Parse::Incomplete if full => {
+                    if conn.read_buf.len() >= self.read_limit(conn) {
+                        return Flow::Close;
+                    }
+                    match self.read_available(conn) {
+                        Ok(stopped) => full = stopped,
+                        Err(()) => return Flow::Close,
+                    }
+                }
                 Parse::Incomplete => {
                     conn.request_started = if conn.read_buf.is_empty() {
                         None
@@ -383,6 +398,9 @@ impl Worker {
                 }
                 Parse::Complete(mut request, consumed) => {
                     conn.read_buf.drain(..consumed);
+                    if conn.read_buf.capacity() > MIN_READ_BUFFER {
+                        conn.read_buf.shrink_to(MIN_READ_BUFFER);
+                    }
                     conn.request_started = None;
                     request.ip = conn.peer;
 
@@ -423,21 +441,25 @@ impl Worker {
         upgrade.map(|upgrade| self.open_websocket(conn, upgrade))
     }
 
-    fn read_available(conn: &mut Connection) -> Result<(), ()> {
+    fn read_limit(&self, conn: &Connection) -> usize {
+        max_read_buffer(conn.parser.body_limit().unwrap_or(self.shared.config.max_body_size))
+    }
+
+    fn read_available(&self, conn: &mut Connection) -> Result<bool, ()> {
+        let limit = self.read_limit(conn);
         let mut chunk = [0u8; 16 * 1024];
         loop {
-            match conn.stream.read(&mut chunk) {
+            let room = limit.saturating_sub(conn.read_buf.len()).min(chunk.len());
+            if room == 0 {
+                return Ok(true);
+            }
+            match conn.stream.read(&mut chunk[..room]) {
                 Ok(0) => {
                     conn.peer_closed = true;
-                    return Ok(());
+                    return Ok(false);
                 }
-                Ok(n) => {
-                    conn.read_buf.extend_from_slice(&chunk[..n]);
-                    if conn.read_buf.len() > MAX_READ_BUFFER {
-                        return Err(());
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Ok(n) => conn.read_buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return Err(()),
             }

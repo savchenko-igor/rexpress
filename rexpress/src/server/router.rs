@@ -80,6 +80,15 @@ impl Shared {
         };
         Next::new(&endpoint.middleware, &handler, on_error).run(request, res);
     }
+
+    pub(super) fn body_limit(&self, request: &Request) -> usize {
+        let patterns = !self.statics.owns(&request.path);
+        match self.routes.find(&request.path, &request.method, patterns) {
+            Lookup::Found(endpoint, _) => endpoint.max_body_size,
+            _ => None,
+        }
+        .unwrap_or(self.config.max_body_size)
+    }
 }
 
 #[cfg(test)]

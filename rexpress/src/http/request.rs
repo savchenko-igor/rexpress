@@ -7,8 +7,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use super::{AppState, Locals, cookie, form};
-#[cfg(feature = "serde")]
+use super::{AppState, Locals, Multipart, cookie, form, multipart};
 use crate::HttpError;
 use crate::session::{self, CookieUpdate, SESSION_COOKIE, Session, SessionHandle, Sessions, StoreError};
 
@@ -108,6 +107,10 @@ impl Request {
             return Err(HttpError::new(415, "expected a JSON body with Content-Type: application/json"));
         }
         serde_json::from_slice(&self.body).map_err(|e| HttpError::bad_request(format!("invalid JSON body: {e}")))
+    }
+
+    pub fn multipart(&self) -> Result<Multipart, HttpError> {
+        multipart::parse(self.header("content-type"), &self.body)
     }
 
     #[cfg(feature = "serde")]

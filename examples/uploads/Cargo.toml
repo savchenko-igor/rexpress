@@ -1,0 +1,9 @@
+[package]
+name = "uploads"
+description = "Example: a form that uploads files as multipart, kept in memory, with a larger body limit on its route"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }

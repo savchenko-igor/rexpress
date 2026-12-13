@@ -46,9 +46,9 @@ const LISTENER: Token = Token(0);
 const WAKER: Token = Token(1);
 const FIRST_CONNECTION_TOKEN: usize = 2;
 
-const MAX_BODY_SIZE: usize = 1024 * 1024;
+const DEFAULT_MAX_BODY_SIZE: usize = 1024 * 1024;
 
-const MAX_READ_BUFFER: usize = 2 * MAX_BODY_SIZE;
+const MIN_READ_BUFFER: usize = 128 * 1024;
 
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -73,6 +73,7 @@ struct Config {
     linger_timeout: Duration,
     shutdown_timeout: Duration,
     max_connections: usize,
+    max_body_size: usize,
 }
 
 impl Default for Config {
@@ -85,8 +86,13 @@ impl Default for Config {
             linger_timeout: Duration::from_secs(2),
             shutdown_timeout: Duration::from_secs(10),
             max_connections: 1000,
+            max_body_size: DEFAULT_MAX_BODY_SIZE,
         }
     }
+}
+
+fn max_read_buffer(max_body: usize) -> usize {
+    max_body.saturating_mul(2).max(MIN_READ_BUFFER)
 }
 
 enum Flow {
@@ -197,6 +203,10 @@ impl HttpServer {
 
     pub fn set_max_connections(&mut self, max: usize) {
         self.config.max_connections = max;
+    }
+
+    pub fn set_max_body_size(&mut self, bytes: usize) {
+        self.config.max_body_size = bytes;
     }
 
     pub fn set_shutdown_timeout(&mut self, secs: u64) {
@@ -446,7 +456,11 @@ where
     F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
     R: IntoResult,
 {
-    Endpoint { middleware, handler: Box::new(move |req, res| handler(req, res).into_result()) }
+    Endpoint {
+        middleware,
+        handler: Box::new(move |req, res| handler(req, res).into_result()),
+        max_body_size: None,
+    }
 }
 
 fn middleware_fn<F, R>(middleware: F) -> MiddlewareFn
@@ -461,11 +475,17 @@ pub struct Route<'a> {
     target: &'a mut dyn Routing,
     path: String,
     middleware: Vec<Middleware>,
+    max_body_size: Option<usize>,
 }
 
 impl<'a> Route<'a> {
     fn new(target: &'a mut dyn Routing, path: &str) -> Self {
-        Self { target, path: path.to_owned(), middleware: Vec::new() }
+        Self { target, path: path.to_owned(), middleware: Vec::new(), max_body_size: None }
+    }
+
+    pub fn max_body_size(mut self, bytes: usize) -> Self {
+        self.max_body_size = Some(bytes);
+        self
     }
 
     pub fn with<F, R>(mut self, middleware: F) -> Self
@@ -482,7 +502,9 @@ impl<'a> Route<'a> {
         F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
         R: IntoResult,
     {
-        self.target.add_endpoint(&self.path, method, endpoint(self.middleware.clone(), handler));
+        let mut endpoint = endpoint(self.middleware.clone(), handler);
+        endpoint.max_body_size = self.max_body_size;
+        self.target.add_endpoint(&self.path, method, endpoint);
         self
     }
 }
@@ -552,8 +574,8 @@ impl Pipeline {
         self.shared.dispatch(0, request)
     }
 
-    pub(crate) fn max_body_size(&self) -> usize {
-        MAX_BODY_SIZE
+    pub(crate) fn max_body_size(&self, request: &Request) -> usize {
+        self.shared.body_limit(request)
     }
 }
 

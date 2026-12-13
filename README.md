@@ -10,7 +10,7 @@ JSON goes through [serde](https://serde.rs).
 **Start**
 - [Highlights](#highlights) and [Features](#features): what rexpress is and does
 - [Quick start](#quick-start): a server in a few lines
-- [Examples](#examples): eight apps to run and read
+- [Examples](#examples): nine apps to run and read
 - [Dependencies](#dependencies)
 
 **Writing an app**
@@ -23,6 +23,8 @@ JSON goes through [serde](https://serde.rs).
 - [Errors](#errors): `?`, `HttpError` and `on_error`
 - [WebSocket](#websocket)
 - [JSON](#json): structs in and out through serde
+- [Uploads and the body limit](#uploads-and-the-body-limit): files from a form with
+  `req.multipart()`, a larger limit for one route
 - [HTTP client](#http-client): requests to other services, [its errors](#errors-of-the-client)
 - [Static files](#static-files): [several directories](#several-directories), [caching](#caching),
   [single-page apps](#single-page-apps)
@@ -61,6 +63,8 @@ JSON goes through [serde](https://serde.rs).
 | error middleware `app.use((err, req, res, next) => ...)` | `server.on_error(\|err, req, res\| ...)` |
 | `res.status(201).json(todo)` | `res.status(201).json(&todo)`, where `Todo` derives `Serialize` |
 | `req.body` after `express.json()` | `let todo: NewTodo = req.json()?;`, see [JSON](#json) |
+| `express.json({ limit: "10mb" })` | `server.set_max_body_size(10 * 1024 * 1024)` |
+| `upload.single("photo")` with multer, then `req.file` | `let form = req.multipart()?;`, then `form.file("photo")` |
 | `await fetch(url)` | `client::get(url).send()?`, see [HTTP client](#http-client) |
 | `await db.query(sql)` in an `async` handler | a blocking query in the handler, after `server.set_handler_threads(128)`; see [Handler threads](#handler-threads) |
 | `res.sendFile(path)` | `res.send_file(path)` |
@@ -101,6 +105,8 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
   `404`
 - JSON with structs through serde: `res.json(&todo)`, `req.json::<NewTodo>()`,
   `req.query_as::<Filter>()`
+- File uploads from HTML forms with `req.multipart()`, and a body limit for the server and for
+  each route
 - An HTTP client for calls to other services, with keep-alive connections, timeouts and
   redirects
 - WebSocket on the same port, with broadcast to every connected client across all workers
@@ -146,6 +152,7 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 | `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list: a router in its own module mounted at `/todos`, structs through serde, and tests of every status it answers |
 | `handler-threads` | http://127.0.0.1:7884 | A JSON API on a stand-in database that takes 5 ms a query: handlers wait for it on 128 [handler threads](#handler-threads), and `/health` answers at once |
 | `spa` | http://127.0.0.1:7885 | A single-page app: pages drawn in the browser at their own addresses, `index.html` for any of them on reload, files that the browser keeps for an hour, and a JSON API |
+| `uploads` | http://127.0.0.1:7886 | A page that uploads files, kept in memory, with a larger body limit on one route |
 
 ```sh
 cargo run -p basic
@@ -154,6 +161,7 @@ cargo run -p websocket-chat
 cargo run -p todo-api
 cargo run -p handler-threads
 cargo run -p spa
+cargo run -p uploads
 cargo run -p http-proxy -- http://127.0.0.1:7878  # in front of basic; --verbose prints headers and bodies
 ```
 
@@ -352,6 +360,7 @@ server.get("/hits", move |_req, res| {
 | `req.query_param("next")` | Decoded value of a query string parameter, like `req.query.next` in Express |
 | `req.form()` | Body decoded as `application/x-www-form-urlencoded` into a `HashMap<String, String>`, like `express.urlencoded()` |
 | `req.json::<T>()`, `req.query_as::<T>()` | Body or query string read into a struct; see [JSON](#json) |
+| `req.multipart()` | Fields and files of a `multipart/form-data` body; see [Uploads](#uploads-and-the-body-limit) |
 | `req.session()`, `req.existing_session()` | Session of the request, loaded from the store on first use; see [Sessions](#sessions) |
 | `req.locals` | Data that the request carries from one middleware layer to the next and to the handler while it is handled, by name and of any type: `req.locals.insert("user", user)`, `req.locals.get::<User>("user")`; see [Middleware](#middleware) |
 | `req.state::<T>()` | A value of the app's state, such as a database pool, shared by all requests; see [Shared state](#shared-state) |
@@ -859,6 +868,77 @@ server.get("/api/items", |_req, res| {
 });
 ```
 
+## Uploads and the body limit
+
+A form with `enctype="multipart/form-data"` sends its text fields and its files in one body.
+`req.multipart()` reads it, as [multer](https://www.npmjs.com/package/multer) does in Express. A
+body is limited to 1 MiB, and `route(path).max_body_size(bytes)` gives a route a limit of its
+own:
+
+```rust
+server.route("/photos").max_body_size(20 * 1024 * 1024).post(|req, res| {
+    let form = req.multipart()?;
+    let title = form.field("title").unwrap_or("untitled");
+    let photo = form.file("photo").ok_or_else(|| HttpError::bad_request("choose a photo"))?;
+    res.text(format!("{title}: {} {} {} bytes", photo.file_name, photo.content_type, photo.bytes.len()));
+    Ok(())
+});
+```
+
+| Express | rexpress |
+|---|---|
+| `app.use(express.json({ limit: "10mb" }))` | `server.set_max_body_size(10 * 1024 * 1024)`, for every route |
+| `multer({ limits: { fileSize: 20 * 1024 * 1024 } })` | `server.route("/photos").max_body_size(20 * 1024 * 1024)` |
+| `upload.single("photo")`, then `req.file` | `let form = req.multipart()?;`, then `form.file("photo")` |
+| `upload.array("photos")`, then `req.files` | `form.files`: all files in the order they came, each with its `field` |
+| `req.body.title` | `form.field("title")`, and `form.fields` with all of them |
+| `file.originalname`, `file.mimetype`, `file.buffer` | `file.file_name`, `file.content_type`, `file.bytes` |
+
+- A body over the limit gets `413` before any middleware or handler runs: at once when its
+  `Content-Length` is over it, or as soon as a chunked body passes it. A client that sends
+  `Expect: 100-continue`, as curl does with a large file, gets the `413` before it sends the body.
+- `server.set_max_body_size(bytes)` sets the limit for the whole server, 1 MiB by default.
+  `max_body_size` on a route sets a larger or a smaller one for the handlers that the route adds
+  after it, as [`with`](#middleware-of-one-route) does for middleware, and a router keeps it when
+  it is mounted. The limit is for the whole body, not for each file as multer's `fileSize` is.
+  Express's `"20mb"` is `20 * 1024 * 1024` bytes here.
+- The whole body is read into memory before middleware run, so a login check in a middleware does
+  not keep a large upload from being read. Give a large limit only to the routes that need it.
+  `req.multipart()` copies the files out of `req.body`, so an upload takes about twice its size in
+  memory until the handler returns.
+- `req.multipart()` returns `Result<Multipart, HttpError>`, as [`req.json()`](#json) does: a body
+  without `Content-Type: multipart/form-data` is a `415` error, and a body without a boundary or
+  with a malformed part is a `400` error with the reason, such as
+  `{"error":"invalid multipart body: the body ends before the last boundary"}`.
+- `form.field(name)` and `form.file(name)` give the first field or file with that name. A text
+  field is read as UTF-8, with invalid bytes replaced.
+- `form.fields` is a `Vec<(String, String)>` and `form.files` a `Vec<UploadedFile>`, so a handler
+  can take the bytes without a copy: `for file in form.files { store(file.file_name, file.bytes) }`.
+- A file input without a chosen file sends a part with an empty file name and no bytes.
+  `req.multipart()` leaves such a part out, so `form.file("photo")` is `None`.
+- `file.content_type` is the type that the client sent, or `text/plain` if it sent none, so it
+  does not prove what the file is.
+- **The file name is not a safe path.** `file.file_name` is the client's text, cut to its last
+  part as multer does: `../../etc/passwd` gives `passwd`, and `..` gives an empty name. It can
+  still be empty, start with a dot, be hundreds of characters long, or be the name of a file that
+  is already there. Store files under names of your own, such as an ID, and show the client's
+  name only escaped with `html_escape`.
+- [examples/uploads](examples/uploads/src/lib.rs) is a page that uploads files, keeps them in
+  memory and lists them, with a larger limit on its upload route only.
+
+In tests, `.field(name, value)` and `.attach(name, file_name, bytes)` send a multipart body, like
+`.field()` and `.attach()` in supertest. `.attach` takes the file's `Content-Type` from the
+extension of its name:
+
+```rust
+let res = client
+    .post("/photos")
+    .field("title", "Holiday")
+    .attach("photo", "beach.png", fs::read("tests/beach.png").unwrap())
+    .send();
+res.expect_status(200);
+```
+
 ## HTTP client
 
 `rexpress::client` makes requests to other services, like `fetch` in Node.js. It speaks HTTP/1.1
@@ -1311,11 +1391,15 @@ With handler threads:
 | `set_request_timeout(secs)` | 30 | Time to receive the whole request including the body, counted from the first byte; then `408` |
 | `set_write_timeout(secs)` | 30 | Time the client may stall while reading a response; then the connection is closed |
 | `set_max_connections(n)` | 1000 | Connections above the limit, counted over all workers, get `503` at once |
+| `set_max_body_size(bytes)` | 1 MiB | The largest request body; a larger one gets `413` |
 | `set_shutdown_timeout(secs)` | 10 | How long a graceful shutdown waits for responses in progress, handlers on handler threads included |
 
-The request line and headers are limited to 8 KiB (`431`), and the body to 1 MiB with
-`Content-Length` or chunked encoding (`413`). Raw input buffered for one connection is limited
-to 2 MiB; above that the connection is closed.
+The request line and headers are limited to 8 KiB (`431`), and the body to `set_max_body_size`,
+or to the `max_body_size` of its [route](#uploads-and-the-body-limit), with `Content-Length` or
+chunked encoding (`413`). Raw input buffered for one connection is limited to twice the body
+limit of the request being read, and at least 128 KiB: 2 MiB by default. When the buffer is
+full, the server stops reading from the connection until it has handled the requests in it; a
+request that does not fit, such as a chunked body in tiny chunks, closes the connection.
 
 ## Behind a proxy
 
@@ -1412,6 +1496,7 @@ fn login_me_logout() {
 | `.send({ name: "alice" })` | `.json(&NewUser { name: "alice".into() })`, or `.json_text(r#"{"name":"alice"}"#)` |
 | `.type("form").send({ name: "alice" })` | `.form([("name", "alice")])` |
 | `.send("raw text")` | `.body("raw text")` |
+| `.field(name, value)`, `.attach(name, file, file_name)` | `.field(name, value)`, `.attach(name, file_name, bytes)` |
 | `.expect(200)` | `.send().expect_status(200)` |
 | `.expect("Content-Type", "application/json")` | `.expect_header("content-type", "application/json")` |
 | `res.status`, `res.headers`, `res.text`, `res.body` | `res.status()`, `res.header(name)`, `res.headers()`, `res.text()`, `res.json()`, `res.json_as::<Todo>()`, `res.body()` |
@@ -1462,6 +1547,9 @@ The tests of the examples:
   stand-in database, and a query that waits for a free connection.
 - [examples/spa/tests/spa.rs](examples/spa/tests/spa.rs): `index.html` at every address of the
   app, files with `max-age`, and the API that answers with JSON, not with the page.
+- [examples/uploads/tests/uploads.rs](examples/uploads/tests/uploads.rs): uploads sent with
+  `.field()` and `.attach()`, the list and the downloads, and the larger limit of the upload
+  route.
 - [examples/react-ssr/tests/ssr.rs](examples/react-ssr/tests/ssr.rs): the page that React renders
   in V8, and the visit counter. On recent Intel and AMD CPUs, V8 runs only in the thread that set
   it up and in threads started from it afterwards. The test harness starts its threads earlier,
@@ -1479,6 +1567,8 @@ tests `req.ip()` with and without trusted proxies. [rexpress/tests/routers.rs](r
 tests routers, `mount` and the middleware of one route, and
 [rexpress/tests/static_files.rs](rexpress/tests/static_files.rs) tests `serve_static`: several
 directories, their order with routes, `max_age` and the fallback page.
+[rexpress/tests/uploads.rs](rexpress/tests/uploads.rs) tests `req.multipart()` and the body
+limits, also on a real port.
 
 ## Project layout
 
@@ -1492,6 +1582,7 @@ examples/todo-api/         JSON API with structs through serde, its routes in a 
 examples/http-proxy/       HTTP gate in front of another server, with the HTTP client
 examples/handler-threads/  handlers that wait on a slow database, on handler threads
 examples/spa/              single-page app with routes in the browser, cached files, JSON API
+examples/uploads/          a form that uploads files, kept in memory
 ```
 
 In each example `src/lib.rs` builds the app, `src/main.rs` starts it, and `tests/` tests it.

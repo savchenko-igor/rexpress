@@ -3,6 +3,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     io::{Read, Seek, SeekFrom},
+    path::Path,
     time::SystemTime,
 };
 
@@ -15,6 +16,8 @@ use crate::{
 };
 
 type CookieJar = BTreeMap<String, String>;
+
+const MULTIPART_BOUNDARY: &str = "rexpress-test-client-boundary-5f0c9a17";
 
 pub struct TestClient {
     pipeline: Pipeline,
@@ -79,12 +82,39 @@ impl<'a> TestRequest<'a> {
         }
     }
 
+    pub fn field(self, name: &str, value: &str) -> Self {
+        let head = format!("Content-Disposition: form-data; name=\"{}\"", form_data_escape(name));
+        self.part(&head, value.as_bytes())
+    }
+
+    pub fn attach(self, name: &str, file_name: &str, bytes: impl AsRef<[u8]>) -> Self {
+        let head = format!(
+            "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}",
+            form_data_escape(name),
+            form_data_escape(file_name),
+            http::mime_type(Path::new(file_name))
+        );
+        self.part(&head, bytes.as_ref())
+    }
+
+    fn part(mut self, head: &str, content: &[u8]) -> Self {
+        let end = format!("--{MULTIPART_BOUNDARY}--\r\n");
+        let mut body = self.body.take().filter(|body| body.ends_with(end.as_bytes())).unwrap_or_default();
+        body.truncate(body.len().saturating_sub(end.len()));
+        body.extend_from_slice(format!("--{MULTIPART_BOUNDARY}\r\n{head}\r\n\r\n").as_bytes());
+        body.extend_from_slice(content);
+        body.extend_from_slice(format!("\r\n{end}").as_bytes());
+        let content_type = format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}");
+        self.default_header("Content-Type", &content_type).body(body)
+    }
+
     pub fn send(self) -> TestResponse {
         let request_line = format!("{} {}", self.method, self.target);
         let raw = self.raw();
         let pipeline = &self.client.pipeline;
 
-        let (response, head_only) = match RequestParser::default().advance(&raw, pipeline.max_body_size()) {
+        let parsed = RequestParser::default().advance_with(&raw, |request| pipeline.max_body_size(request));
+        let (response, head_only) = match parsed {
             Parse::Complete(request, _) => {
                 let head_only = request.method == "HEAD";
                 (pipeline.dispatch(request), head_only)
@@ -212,6 +242,10 @@ fn read_body(body: Body, request_line: &str) -> Vec<u8> {
         }
         Body::Stream(chunks) => chunks.flatten().collect(),
     }
+}
+
+fn form_data_escape(text: &str) -> String {
+    text.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A")
 }
 
 fn store_cookies(jar: &mut CookieJar, response: &TestResponse) {

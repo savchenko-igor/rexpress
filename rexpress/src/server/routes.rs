@@ -6,6 +6,7 @@ use crate::{http::Params, middleware::Middleware};
 pub(super) struct Endpoint {
     pub(super) middleware: Vec<Middleware>,
     pub(super) handler: Handler,
+    pub(super) max_body_size: Option<usize>,
 }
 
 #[derive(Default)]
@@ -256,7 +257,8 @@ mod tests {
                 res.text(pattern);
                 Ok(())
             });
-            table.add(pattern, (method != "ALL").then_some(method), Endpoint { middleware: Vec::new(), handler });
+            let endpoint = Endpoint { middleware: Vec::new(), handler, max_body_size: None };
+            table.add(pattern, (method != "ALL").then_some(method), endpoint);
         }
         table
     }

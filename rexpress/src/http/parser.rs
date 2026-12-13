@@ -36,6 +36,7 @@ enum State {
         start: usize,
         len: usize,
         send_continue: bool,
+        max_body: usize,
     },
     Chunked {
         request: Request,
@@ -43,6 +44,7 @@ enum State {
         body: Vec<u8>,
         trailers_from: Option<usize>,
         send_continue: bool,
+        max_body: usize,
     },
 }
 
@@ -57,7 +59,19 @@ impl RequestParser {
         matches!(self.state, State::Head { .. })
     }
 
+    pub fn body_limit(&self) -> Option<usize> {
+        match self.state {
+            State::Head { .. } => None,
+            State::Body { max_body, .. } | State::Chunked { max_body, .. } => Some(max_body),
+        }
+    }
+
+    #[cfg(test)]
     pub fn advance(&mut self, buf: &[u8], max_body: usize) -> Parse {
+        self.advance_with(buf, |_| max_body)
+    }
+
+    pub fn advance_with(&mut self, buf: &[u8], limit_for: impl Fn(&Request) -> usize) -> Parse {
         loop {
             match &mut self.state {
                 State::Head { scanned } => {
@@ -88,6 +102,7 @@ impl RequestParser {
                             return Parse::Complete(head.request, start);
                         }
                         Framing::Length(len) => {
+                            let max_body = limit_for(&head.request);
                             if len > max_body {
                                 return Parse::Error(413);
                             }
@@ -96,15 +111,18 @@ impl RequestParser {
                                 start,
                                 len,
                                 send_continue: head.expect_continue,
+                                max_body,
                             };
                         }
                         Framing::Chunked => {
+                            let max_body = limit_for(&head.request);
                             self.state = State::Chunked {
                                 request: head.request,
                                 pos: start,
                                 body: Vec::new(),
                                 trailers_from: None,
                                 send_continue: head.expect_continue,
+                                max_body,
                             };
                         }
                     }
@@ -126,8 +144,8 @@ impl RequestParser {
                     return Parse::Complete(request, end);
                 }
 
-                State::Chunked { pos, body, trailers_from, send_continue, .. } => {
-                    match decode_chunks(buf, pos, body, trailers_from, max_body) {
+                State::Chunked { pos, body, trailers_from, send_continue, max_body, .. } => {
+                    match decode_chunks(buf, pos, body, trailers_from, *max_body) {
                         Step::NeedMore => {
                             return if mem::take(send_continue) {
                                 Parse::ExpectContinue
@@ -576,6 +594,40 @@ mod tests {
         assert!(matches!(parser.advance(&full, MAX), Parse::Complete(_, _)));
 
         assert_eq!(error(b"POST /x HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 9999\r\n\r\n"), 413);
+    }
+
+    #[test]
+    fn the_body_limit_of_a_request_comes_from_its_head() {
+        let limit = |req: &Request| if req.path == "/upload" { 8 } else { 4 };
+        let raw = b"POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabcdef";
+        let mut parser = RequestParser::default();
+        assert_eq!(parser.body_limit(), None);
+        assert!(matches!(parser.advance_with(&raw[..raw.len() - 1], limit), Parse::Incomplete));
+        assert_eq!(parser.body_limit(), Some(8));
+        let Parse::Complete(req, _) = parser.advance_with(raw, limit) else { panic!("not complete") };
+        assert_eq!((req.body.as_slice(), parser.body_limit()), (&b"abcdef"[..], None));
+
+        let other = b"POST /other HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabcdef";
+        assert!(matches!(RequestParser::default().advance_with(other, limit), Parse::Error(413)));
+
+        let chunked = |path: &str, chunks: &str| {
+            let raw = format!("POST {path} HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}0\r\n\r\n");
+            match RequestParser::default().advance_with(raw.as_bytes(), limit) {
+                Parse::Complete(req, _) => Ok(req.body.len()),
+                Parse::Error(status) => Err(status),
+                _ => panic!("incomplete"),
+            }
+        };
+        assert_eq!(chunked("/upload", "3\r\nabc\r\n5\r\ndefgh\r\n"), Ok(8));
+        assert_eq!(chunked("/upload", "3\r\nabc\r\n6\r\ndefghi\r\n"), Err(413));
+        assert_eq!(chunked("/other", "3\r\nabc\r\n2\r\nde\r\n"), Err(413));
+    }
+
+    #[test]
+    fn a_request_without_a_body_needs_no_limit() {
+        let mut parser = RequestParser::default();
+        let parsed = parser.advance_with(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", |_| unreachable!());
+        assert!(matches!(parsed, Parse::Complete(..)));
     }
 
     #[test]

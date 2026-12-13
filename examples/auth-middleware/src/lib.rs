@@ -1,10 +1,12 @@
 use std::{
     collections::HashMap,
     sync::{Mutex, MutexGuard, PoisonError},
-    time::Instant,
 };
 
-use rexpress::{HttpError, HttpServer, MemorySessionStore, Next, Request, Response, html_escape};
+use rexpress::{
+    HttpError, HttpServer, MemorySessionStore, Next, Request, Response, html_escape,
+    middleware::{logger, rate_limit, security_headers},
+};
 use serde::{Deserialize, Serialize};
 
 const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
@@ -71,24 +73,18 @@ pub fn app() -> HttpServer {
     server.set_static_directory(STATIC_DIR);
     server.set_state(Users::new());
 
-    server.use_middleware("/", log_request);
+    server.use_middleware("/", logger());
+    server.use_middleware("/", security_headers());
 
     server.get("/", |_req, res| res.html(HOME_PAGE));
     server.get("/account", |_req, res| res.redirect_with(301, ACCOUNT_PATH));
-    server.route(LOGIN_PATH).get(login_page).post(login);
+    server.route(LOGIN_PATH).get(login_page).with(rate_limit(5, 60)).post(login);
 
     server.route(ACCOUNT_PATH).with(require_login).get(account_page);
     server.route("/account/changeName").with(require_login).post(change_name);
     server.route("/account/logout").with(require_login).post(logout);
 
     server
-}
-
-fn log_request(req: &mut Request, res: &mut Response, next: Next<'_>) {
-    let started = Instant::now();
-    next.run(req, res);
-    let ms = started.elapsed().as_secs_f64() * 1000.0;
-    eprintln!("[w{}] {} {} -> {} in {ms:.2} ms", req.worker(), req.method, req.path, res.status_code());
 }
 
 fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {

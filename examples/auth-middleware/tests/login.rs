@@ -123,3 +123,24 @@ fn logout_ends_the_session() {
     assert_eq!(browser.cookie("SID"), None);
     browser.get("/account/index").send().expect_status(303);
 }
+
+#[test]
+fn the_login_form_takes_five_tries_a_minute() {
+    let client = TestClient::new(app());
+    let wrong_password = || client.post("/account/login").form([("login", "alice"), ("password", "builder")]).send();
+    for _ in 0..5 {
+        wrong_password().expect_status(401);
+    }
+    wrong_password().expect_status(429).expect_header("retry-after", "60");
+    client.get("/account/login").send().expect_status(200);
+}
+
+#[test]
+fn pages_have_the_security_headers() {
+    TestClient::new(app())
+        .get("/")
+        .send()
+        .expect_header("x-content-type-options", "nosniff")
+        .expect_header("x-frame-options", "SAMEORIGIN")
+        .expect_header("referrer-policy", "no-referrer");
+}

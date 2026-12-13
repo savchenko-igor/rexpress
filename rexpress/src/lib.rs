@@ -4,7 +4,7 @@ mod gzip;
 pub mod http;
 pub mod json;
 mod message;
-mod middleware;
+pub mod middleware;
 mod server;
 pub mod session;
 pub mod testing;

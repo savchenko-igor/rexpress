@@ -18,8 +18,9 @@ JSON goes through [serde](https://serde.rs).
   [routers](#routers) for parts of the app, [shared state](#shared-state)
 - [Request](#request) and [Response](#response): what a handler reads and sends,
   [cookies](#cookies), [redirects](#redirects)
-- [Middleware](#middleware): code that runs before handlers, such as a login check, and
-  [middleware of one route](#middleware-of-one-route)
+- [Middleware](#middleware): code that runs before handlers, such as a login check,
+  [middleware of one route](#middleware-of-one-route) and [bundled middleware](#bundled-middleware):
+  a request log, security headers, CORS and a rate limit
 - [Errors](#errors): `?`, `HttpError` and `on_error`
 - [WebSocket](#websocket)
 - [JSON](#json): structs in and out through serde
@@ -70,6 +71,7 @@ JSON goes through [serde](https://serde.rs).
 | `res.sendFile(path)` | `res.send_file(path)` |
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
 | `app.get("/admin", requireLogin, adminPage)` | `server.route("/admin").with(require_login).get(admin_page)`; see [Middleware of one route](#middleware-of-one-route) |
+| `morgan`, `helmet`, `cors` and `express-rate-limit` from npm | `logger()`, `security_headers()`, `cors(Cors::new())` and `rate_limit(100, 60)` from `rexpress::middleware`; see [Bundled middleware](#bundled-middleware) |
 | `app.use("/assets", express.static("public", { maxAge: "1d" }))` | `server.serve_static("/assets", "public").max_age(24 * 60 * 60)`; see [Static files](#static-files) |
 | `connect-history-api-fallback` for a single-page app | `server.serve_static("/", "dist").fallback("index.html")`; see [Single-page apps](#single-page-apps) |
 | `req.session` with `express-session` | `req.session()` after `server.enable_sessions(MemorySessionStore::new(), ttl_secs)` |
@@ -100,6 +102,7 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
   and `server.mount` puts under a prefix
 - Express-style middleware by path prefix or on one route, which passes values of any type to
   the handler in `req.locals`
+- Bundled middleware: a request log, security headers, CORS and a rate limit
 - App-wide state, such as a database pool, that every handler reads with `req.state::<T>()`
 - Handlers and middleware that return `rexpress::Result`, and `HttpError` for answers such as
   `404`
@@ -147,9 +150,9 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 | `basic` | http://127.0.0.1:7878 | Pages, login and logout with a cookie for the page's JavaScript and the client's address, JSON API, NDJSON streaming, static files, sessions stored as JSON files |
 | `react-ssr` | http://127.0.0.1:7879 | React rendered in V8 inside the server, hydration in the browser, sessions in memory |
 | `websocket-chat` | http://127.0.0.1:7881 | Chat in the browser over WebSocket, broadcast to every open tab, online counter |
-| `auth-middleware` | http://127.0.0.1:7880 | Middleware on the account routes that sends visitors who are not logged in to a login form, account page, name change over a JSON API, request logging, sessions in memory |
+| `auth-middleware` | http://127.0.0.1:7880 | Middleware on the account routes that sends visitors who are not logged in to a login form, account page, name change over a JSON API, sessions in memory, and the bundled request log, security headers and 5 login tries a minute |
 | `http-proxy` | http://127.0.0.1:7882 | An HTTP gate: passes every request on to another server with the HTTP client and prints the exchange |
-| `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list: a router in its own module mounted at `/todos`, structs through serde, and tests of every status it answers |
+| `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list: a router in its own module mounted at `/todos`, structs through serde, CORS for a frontend on another port, and tests of every status it answers |
 | `handler-threads` | http://127.0.0.1:7884 | A JSON API on a stand-in database that takes 5 ms a query: handlers wait for it on 128 [handler threads](#handler-threads), and `/health` answers at once |
 | `spa` | http://127.0.0.1:7885 | A single-page app: pages drawn in the browser at their own addresses, `index.html` for any of them on reload, files that the browser keeps for an hour, and a JSON API |
 | `uploads` | http://127.0.0.1:7886 | A page that uploads files, kept in memory, with a larger body limit on one route |
@@ -572,6 +575,8 @@ server.use_middleware("/", |req, res, next| {
 });
 ```
 
+  A ready one is [`logger()`](#logger).
+
 - Headers that a middleware sets before `next.run` stay on the response, including on the
   `404` and `405` responses of rexpress and on error answers.
 - A middleware returns nothing, or `rexpress::Result` like a handler.
@@ -623,6 +628,151 @@ server.route("/account/name").with(require_login).post(change_name);
 - `HEAD` runs the middleware of `get`. `OPTIONS` without its own handler, `404` and `405` do not
   reach it.
 - A route of a [router](#routers) keeps its middleware when the router is mounted.
+
+### Bundled middleware
+
+`rexpress::middleware` has the middleware that most apps need, the ones Express apps take from
+npm:
+
+```rust
+use rexpress::middleware::{Cors, cors, logger, rate_limit, security_headers};
+
+server.use_middleware("/", logger());
+server.use_middleware("/", security_headers());
+server.use_middleware("/api", cors(Cors::new().origin("https://app.example.com")));
+server.use_middleware("/api", rate_limit(100, 60));
+```
+
+| Express | rexpress |
+|---|---|
+| `app.use(morgan("dev"))` | `server.use_middleware("/", logger())` |
+| `app.use(helmet())` | `server.use_middleware("/", security_headers())` |
+| `app.use(helmet.hsts({ maxAge: 31536000 }))` | `server.use_middleware("/", hsts(365 * 24 * 60 * 60))` |
+| `app.use(helmet.contentSecurityPolicy(...))` | `server.use_middleware("/", content_security_policy("default-src 'self'"))` |
+| `app.use(cors())` | `server.use_middleware("/", cors(Cors::new()))` |
+| `app.use(cors({ origin: "https://app.example.com", credentials: true }))` | `server.use_middleware("/", cors(Cors::new().origin("https://app.example.com").credentials()))` |
+| `app.use(cors({ exposedHeaders: ["Location"], maxAge: 600 }))` | `server.use_middleware("/", cors(Cors::new().expose(&["Location"]).max_age(600)))` |
+| `app.use(rateLimit({ windowMs: 60_000, limit: 100 }))` | `server.use_middleware("/", rate_limit(100, 60))` |
+
+They are ordinary middleware: each goes on a path prefix with `use_middleware`, or on one route
+with `with`, and they run in the order of the calls.
+
+#### Logger
+
+`logger()` prints one line for each request to stderr, when the response is ready:
+
+```text
+[w3] GET /account/index -> 200 in 0.42 ms
+[w0] POST /account/login -> 429 in 0.03 ms
+```
+
+- The line has the worker, the method, the path without the query string, the status that the
+  client gets, and the time the server spent on the request.
+- Add it first. Then it also times the middleware after it and prints the answers they give,
+  such as `401` from a login check or `429` from `rate_limit`.
+
+#### Security headers
+
+`security_headers()` puts three headers on every response, as `helmet` does:
+
+| Header | What it does |
+|---|---|
+| `X-Content-Type-Options: nosniff` | The browser takes the `Content-Type` as it is and does not guess another one, so an uploaded text file never runs as a script |
+| `X-Frame-Options: SAMEORIGIN` | Only pages of the same site can show the page in a frame, so another site cannot hide it under its own buttons |
+| `Referrer-Policy: no-referrer` | Links to other sites do not tell them which page the user came from |
+
+Two more headers are separate, because each needs a decision about the site:
+
+```rust
+use rexpress::middleware::{content_security_policy, hsts};
+
+server.use_middleware("/", hsts(365 * 24 * 60 * 60));
+server.use_middleware("/", content_security_policy("default-src 'self'"));
+```
+
+- `hsts(secs)` sends `Strict-Transport-Security: max-age=secs`. A browser that got it over
+  HTTPS goes to the site only over HTTPS until then. Add it when the site works over HTTPS,
+  which nginx or another proxy in front usually provides (see [Behind a proxy](#behind-a-proxy)).
+- `content_security_policy(policy)` sends the policy as it is. `default-src 'self'` lets the
+  page load scripts, styles and images only from its own site, and stops `<script>` and `style`
+  written inside the page. `helmet` sends a policy like it by default; here it is separate,
+  because pages with `<script>` inside, as in the examples, would stop working.
+- The headers are set before the handler runs, so a handler can change one for its page with
+  `res.set_header("X-Frame-Options", "DENY")`. Static files, `404` and error answers get them
+  too.
+
+#### CORS
+
+A page from one site, such as `https://app.example.com`, can call an API on another one, such
+as `https://api.example.com`, only if the API allows it with CORS headers. `cors(options)` sends
+them:
+
+```rust
+server.use_middleware("/api", cors(Cors::new()));
+```
+
+```rust
+let frontend = Cors::new().origin("https://app.example.com").origin("http://localhost:5173");
+server.use_middleware("/api", cors(frontend.credentials()));
+```
+
+- `Cors::new()` allows every site with `Access-Control-Allow-Origin: *`, as `cors()` does in
+  Express.
+- `.origin(origin)` allows one site, and can be repeated. A request from a site in the list gets
+  `Access-Control-Allow-Origin` with its origin. A request from another site gets no CORS headers,
+  so the browser does not let that page read the answer. These responses have `Vary: Origin`, so
+  a cache keeps them apart.
+- `.credentials()` lets the page send its cookies, with `fetch(url, { credentials: "include" })`,
+  and read the answer: `Access-Control-Allow-Credentials: true`. It needs a list of origins:
+  `cors(Cors::new().credentials())` panics at startup, because it would let every site act with
+  the user's cookies.
+- Before some requests, such as a `PUT`, a `DELETE` or a `POST` with JSON, the browser asks for
+  permission with an `OPTIONS` request, the preflight. `cors` answers it itself with `204`. The
+  methods it allows are `GET, HEAD, PUT, PATCH, POST, DELETE`, or the list of
+  `.methods(&["GET", "POST"])`. The headers it allows are those the browser asks for, or the
+  list of `.headers(&["Content-Type"])`.
+- `.max_age(secs)` lets the browser keep the answer to the preflight for `secs` seconds with
+  `Access-Control-Max-Age`, so it does not ask again before each such request. Without it the
+  browser keeps the answer for 5 seconds. A handler cannot set this header, because the
+  preflight does not reach it.
+- From an answer to another site, a page can read only `Cache-Control`, `Content-Language`,
+  `Content-Length`, `Content-Type`, `Expires`, `Last-Modified` and `Pragma`.
+  `.expose(&["Location", "X-Total-Count"])` lets it read more headers with
+  `Access-Control-Expose-Headers`, such as the `Location` of a new todo after `201`. A handler
+  can also do it for its own answer:
+  `res.set_header("Access-Control-Expose-Headers", "X-Total-Count")`.
+- The [todo-api](examples/todo-api/src/lib.rs) example lets a frontend on
+  `http://localhost:5173`, the Vite dev server, call its API and read the `Location` of a new
+  todo:
+
+  ```rust
+  let frontend = Cors::new().origin("http://localhost:5173").expose(&["Location"]).max_age(600);
+  server.use_middleware("/todos", cors(frontend));
+  ```
+
+#### Rate limit
+
+`rate_limit(limit, window_secs)` lets a client make `limit` requests in `window_secs` seconds,
+like `express-rate-limit`:
+
+```rust
+server.use_middleware("/api", rate_limit(100, 60));
+server.route("/account/login").get(login_page).with(rate_limit(5, 60)).post(login);
+```
+
+- A client is an address, `req.ip()`. Behind a proxy, set the
+  [trusted proxies](#behind-a-proxy), or every client has the proxy's address and they share one
+  count.
+- The window starts with the first request of the client and lasts `window_secs`, and then the
+  count starts again.
+- Each answer has `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, the seconds
+  until the window ends. A request over the limit gets `429` with `Retry-After` and
+  `{"error":"too many requests"}`, and the handler does not run.
+- Each `rate_limit` counts for itself: above, the login form allows 5 tries a minute, apart from
+  the 100 requests of `/api`, and only `POST` counts, since `with` comes after `get`.
+- The counts are kept in memory, shared by the workers, and start from zero when the server
+  restarts. Several servers behind a load balancer count each for itself.
+- `rate_limit(0, 60)` and `rate_limit(100, 0)` panic at startup.
 
 ## Errors
 
@@ -1569,6 +1719,8 @@ tests routers, `mount` and the middleware of one route, and
 directories, their order with routes, `max_age` and the fallback page.
 [rexpress/tests/uploads.rs](rexpress/tests/uploads.rs) tests `req.multipart()` and the body
 limits, also on a real port.
+[rexpress/tests/bundled_middleware.rs](rexpress/tests/bundled_middleware.rs) tests the
+bundled middleware.
 
 ## Project layout
 

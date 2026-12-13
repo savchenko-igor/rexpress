@@ -1,9 +1,19 @@
+mod cors;
+mod headers;
+mod logger;
+mod rate_limit;
+
 use std::sync::Arc;
 
 use crate::{
     error::{ErrorHandler, Result, run_guarded},
     http::{Request, Response},
 };
+
+pub use cors::{Cors, cors};
+pub use headers::{content_security_policy, hsts, security_headers};
+pub use logger::logger;
+pub use rate_limit::rate_limit;
 
 pub(crate) type MiddlewareFn = Arc<dyn for<'a> Fn(&mut Request, &mut Response, Next<'a>) -> Result + Send + Sync>;
 

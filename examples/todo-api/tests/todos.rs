@@ -86,3 +86,29 @@ fn a_missing_todo_is_404_and_a_missing_method_is_405() {
     client.put("/todos/1").send().expect_status(405).expect_header("allow", "DELETE, GET, HEAD, OPTIONS, PATCH");
     client.delete("/todos").send().expect_status(405).expect_header("allow", "GET, HEAD, OPTIONS, POST");
 }
+
+#[test]
+fn a_page_from_the_frontend_dev_server_may_call_the_api() {
+    let client = TestClient::new(app());
+    let frontend = "http://localhost:5173";
+    client.get("/todos").header("Origin", frontend).send().expect_header("access-control-allow-origin", frontend);
+    client
+        .options("/todos")
+        .header("Origin", frontend)
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Headers", "content-type")
+        .send()
+        .expect_status(204)
+        .expect_header("access-control-allow-origin", frontend)
+        .expect_header("access-control-allow-headers", "content-type")
+        .expect_header("access-control-max-age", "600");
+
+    let created = client.post("/todos").header("Origin", frontend).json(&NewTodo { title: "Buy milk".into() }).send();
+    created
+        .expect_status(201)
+        .expect_header("location", "/todos/1")
+        .expect_header("access-control-expose-headers", "Location");
+
+    let other = client.get("/todos").header("Origin", "https://evil.example").send();
+    assert_eq!(other.header("access-control-allow-origin"), None);
+}

@@ -72,15 +72,14 @@ pub fn app() -> HttpServer {
     server.set_state(Users::new());
 
     server.use_middleware("/", log_request);
-    server.use_middleware("/account", require_login);
 
     server.get("/", |_req, res| res.html(HOME_PAGE));
     server.get("/account", |_req, res| res.redirect(ACCOUNT_PATH));
-
     server.route(LOGIN_PATH).get(login_page).post(login);
-    server.get(ACCOUNT_PATH, account_page);
-    server.post("/account/changeName", change_name);
-    server.post("/account/logout", logout);
+
+    server.route(ACCOUNT_PATH).with(require_login).get(account_page);
+    server.route("/account/changeName").with(require_login).post(change_name);
+    server.route("/account/logout").with(require_login).post(logout);
 
     server
 }
@@ -93,9 +92,6 @@ fn log_request(req: &mut Request, res: &mut Response, next: Next<'_>) {
 }
 
 fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {
-    if req.path == LOGIN_PATH {
-        return next.run(req, res);
-    }
     let login = match req.existing_session() {
         Ok(session) => session.and_then(|s| s.get("login").map(str::to_owned)),
         Err(e) => {

@@ -1,28 +1,33 @@
 use std::collections::HashMap;
 
 use super::{Handler, allow_header};
-use crate::http::Params;
+use crate::{http::Params, middleware::Middleware};
+
+pub(super) struct Endpoint {
+    pub(super) middleware: Vec<Middleware>,
+    pub(super) handler: Handler,
+}
 
 #[derive(Default)]
 struct Methods {
-    one: HashMap<String, Handler>,
-    any: Option<Handler>,
+    one: HashMap<String, Endpoint>,
+    any: Option<Endpoint>,
 }
 
 impl Methods {
-    fn find(&self, method: &str) -> Option<&Handler> {
+    fn find(&self, method: &str) -> Option<&Endpoint> {
         self.one
             .get(method)
             .or_else(|| if method == "HEAD" { self.one.get("GET") } else { None })
             .or(self.any.as_ref())
     }
 
-    fn add(&mut self, method: Option<&str>, handler: Handler) {
+    fn add(&mut self, method: Option<&str>, endpoint: Endpoint) {
         match method {
             Some(method) => {
-                self.one.insert(method.to_owned(), handler);
+                self.one.insert(method.to_owned(), endpoint);
             }
-            None => self.any = Some(handler),
+            None => self.any = Some(endpoint),
         }
     }
 
@@ -103,7 +108,7 @@ fn entry<'a, T: Default>(items: &'a mut Vec<(String, T)>, name: &str) -> &'a mut
 }
 
 pub(super) enum Lookup<'a> {
-    Found(&'a Handler, Params),
+    Found(&'a Endpoint, Params),
     WrongMethod(String),
     Missing,
 }
@@ -115,8 +120,8 @@ pub(super) struct Routes {
 }
 
 impl Routes {
-    pub(super) fn add(&mut self, pattern: &str, method: Option<&str>, handler: Handler) {
-        let segments = parse(pattern).unwrap_or_else(|error| panic!("invalid route {pattern:?}: {error}"));
+    pub(super) fn add(&mut self, pattern: &str, method: Option<&str>, endpoint: Endpoint) {
+        let segments = checked(pattern);
         let fixed: Option<Vec<&str>> = segments
             .iter()
             .map(|segment| if let Segment::Fixed(text) = segment { Some(*text) } else { None })
@@ -125,7 +130,7 @@ impl Routes {
             Some(fixed) => self.exact.entry(format!("/{}", fixed.join("/"))).or_default(),
             None => self.tree.insert(&segments),
         };
-        methods.add(method, handler);
+        methods.add(method, endpoint);
     }
 
     pub(super) fn find(&self, path: &str, method: &str, patterns: bool) -> Lookup<'_> {
@@ -137,8 +142,8 @@ impl Routes {
         let mut allow = Vec::new();
         let mut matched = false;
         if let Some(methods) = self.exact.get(&path[..=rest.len()]) {
-            if let Some(handler) = methods.find(method) {
-                return Lookup::Found(handler, Params::default());
+            if let Some(endpoint) = methods.find(method) {
+                return Lookup::Found(endpoint, Params::default());
             }
             matched = true;
             allow.extend(methods.names());
@@ -147,9 +152,9 @@ impl Routes {
         if patterns {
             let mut found = None;
             self.tree.walk(rest, &mut Vec::new(), &mut |methods, values| match methods.find(method) {
-                Some(handler) => {
+                Some(endpoint) => {
                     let values = values.iter().map(|&(name, value)| (name.to_owned(), value.to_owned()));
-                    found = Some((handler, Params::new(values.collect())));
+                    found = Some((endpoint, Params::new(values.collect())));
                     true
                 }
                 None => {
@@ -158,8 +163,8 @@ impl Routes {
                     false
                 }
             });
-            if let Some((handler, params)) = found {
-                return Lookup::Found(handler, params);
+            if let Some((endpoint, params)) = found {
+                return Lookup::Found(endpoint, params);
             }
         }
 
@@ -171,6 +176,22 @@ impl Routes {
         self.tree.each(&mut |methods| names.extend(methods.names()));
         names
     }
+}
+
+pub(super) fn check(pattern: &str) {
+    checked(pattern);
+}
+
+pub(super) fn check_prefix(prefix: &str) -> bool {
+    let segments = parse(prefix).unwrap_or_else(|error| panic!("mount: invalid prefix {prefix:?}: {error}"));
+    if let Some(Segment::Wildcard(name)) = segments.last() {
+        panic!("mount: the prefix {prefix:?} ends with the wildcard \"*{name}\", so no path can go after it");
+    }
+    segments.iter().any(|segment| matches!(segment, Segment::Param(_)))
+}
+
+fn checked(pattern: &str) -> Vec<Segment<'_>> {
+    parse(pattern).unwrap_or_else(|error| panic!("invalid route {pattern:?}: {error}"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -235,13 +256,13 @@ mod tests {
                 res.text(pattern);
                 Ok(())
             });
-            table.add(pattern, (method != "ALL").then_some(method), handler);
+            table.add(pattern, (method != "ALL").then_some(method), Endpoint { middleware: Vec::new(), handler });
         }
         table
     }
 
     fn found(table: &Routes, method: &str, path: &str) -> Option<String> {
-        let Lookup::Found(handler, params) = table.find(path, method, true) else {
+        let Lookup::Found(endpoint, params) = table.find(path, method, true) else {
             return None;
         };
         let Parse::Complete(mut req, _) = RequestParser::default().advance(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", 1024)
@@ -249,7 +270,7 @@ mod tests {
             unreachable!()
         };
         let mut res = Response::new();
-        handler(&mut req, &mut res).unwrap();
+        (endpoint.handler)(&mut req, &mut res).unwrap();
         let Body::Bytes(pattern) = res.body else { unreachable!() };
         let mut text = String::from_utf8(pattern).unwrap();
         for (name, value) in params.iter() {

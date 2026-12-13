@@ -7,6 +7,7 @@ use super::{
 use crate::{
     error::run_guarded,
     http::{Request, Response},
+    middleware::Next,
     websocket,
 };
 
@@ -44,9 +45,13 @@ impl Shared {
 
         let patterns = self.static_target(&request.path).is_none();
         match self.routes.find(&request.path, &request.method, patterns) {
-            Lookup::Found(handler, params) => {
+            Lookup::Found(endpoint, params) => {
                 request.params = params;
-                return run_guarded(&*self.on_error, request, res, handler);
+                let on_error = &*self.on_error;
+                let handler = |req: &mut Request, res: &mut Response| {
+                    run_guarded(on_error, req, res, &endpoint.handler);
+                };
+                return Next::new(&endpoint.middleware, &handler, on_error).run(request, res);
             }
             Lookup::WrongMethod(allow) if request.method == "OPTIONS" => return res.adopt(allowed(allow)),
             Lookup::WrongMethod(allow) => return res.adopt(method_not_allowed(allow)),

@@ -1,10 +1,13 @@
+use std::sync::Arc;
+
 use crate::{
     error::{ErrorHandler, Result, run_guarded},
     http::{Request, Response},
 };
 
-pub(crate) type MiddlewareFn = Box<dyn for<'a> Fn(&mut Request, &mut Response, Next<'a>) -> Result + Send + Sync>;
+pub(crate) type MiddlewareFn = Arc<dyn for<'a> Fn(&mut Request, &mut Response, Next<'a>) -> Result + Send + Sync>;
 
+#[derive(Clone)]
 pub(crate) struct Middleware {
     prefix: String,
     run: MiddlewareFn,
@@ -13,6 +16,10 @@ pub(crate) struct Middleware {
 impl Middleware {
     pub(crate) fn new(prefix: &str, run: MiddlewareFn) -> Self {
         Self { prefix: prefix.trim_end_matches('/').to_owned(), run }
+    }
+
+    pub(crate) fn under(self, prefix: &str) -> Self {
+        Self::new(&crate::server::join(prefix, &self.prefix), self.run)
     }
 
     fn matches(&self, path: &str) -> bool {
@@ -81,14 +88,24 @@ mod tests {
 
     #[test]
     fn prefix_matches_whole_segments() {
-        let account = Middleware::new("/account/", Box::new(noop));
+        let account = Middleware::new("/account/", Arc::new(noop));
         assert!(account.matches("/account"));
         assert!(account.matches("/account/settings"));
         assert!(!account.matches("/accounts"));
         assert!(!account.matches("/"));
 
-        let root = Middleware::new("/", Box::new(noop));
+        let root = Middleware::new("/", Arc::new(noop));
         assert!(root.matches("/") && root.matches("/anything/here"));
+    }
+
+    #[test]
+    fn a_router_middleware_goes_under_the_prefix_of_its_mount() {
+        let under = |mount: &str, prefix: &str| Middleware::new(prefix, Arc::new(noop)).under(mount).prefix;
+        assert_eq!(under("/api", "/admin"), "/api/admin");
+        assert_eq!(under("/api/", "/"), "/api");
+        assert_eq!(under("/", "/admin/"), "/admin");
+        assert_eq!(under("/", "/"), "", "the whole site");
+        assert_eq!(under("/api", "admin"), "/api/admin");
     }
 
     #[test]
@@ -98,7 +115,7 @@ mod tests {
         let chain = [
             Middleware::new(
                 "/",
-                Box::new(move |req, res, next| {
+                Arc::new(move |req, res, next| {
                     a.lock().unwrap().push("logger before");
                     next.run(req, res);
                     a.lock().unwrap().push("logger after");
@@ -107,7 +124,7 @@ mod tests {
             ),
             Middleware::new(
                 "/account",
-                Box::new(move |req, res, next| {
+                Arc::new(move |req, res, next| {
                     b.lock().unwrap().push("auth");
                     if req.path == "/account/open" {
                         req.locals.insert("user".to_owned(), "alice".to_owned());
@@ -144,14 +161,14 @@ mod tests {
         let chain = [
             Middleware::new(
                 "/",
-                Box::new(move |req, res, next| {
+                Arc::new(move |req, res, next| {
                     next.run(req, res);
                     seen.lock().unwrap().push(res.status);
                     Ok(())
                 }),
             ),
-            Middleware::new("/denied", Box::new(|_req, _res, _next| Err(HttpError::forbidden("no entry")))),
-            Middleware::new("/broken", Box::new(|_req, _res, _next| panic!("middleware bug"))),
+            Middleware::new("/denied", Arc::new(|_req, _res, _next| Err(HttpError::forbidden("no entry")))),
+            Middleware::new("/broken", Arc::new(|_req, _res, _next| panic!("middleware bug"))),
         ];
         let terminal = |_req: &mut Request, res: &mut Response| res.text("handler");
 

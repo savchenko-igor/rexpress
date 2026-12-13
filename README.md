@@ -15,10 +15,11 @@ JSON goes through [serde](https://serde.rs).
 
 **Writing an app**
 - [Routing](#routing): `server.get("/users/:id", ...)`, [route parameters](#route-parameters),
-  [shared state](#shared-state)
+  [routers](#routers) for parts of the app, [shared state](#shared-state)
 - [Request](#request) and [Response](#response): what a handler reads and sends,
   [cookies](#cookies)
-- [Middleware](#middleware): code that runs before handlers, such as a login check
+- [Middleware](#middleware): code that runs before handlers, such as a login check, and
+  [middleware of one route](#middleware-of-one-route)
 - [Errors](#errors): `?`, `HttpError` and `on_error`
 - [WebSocket](#websocket)
 - [JSON](#json): structs in and out through serde
@@ -54,6 +55,7 @@ JSON goes through [serde](https://serde.rs).
 | `app.get("/", (req, res) => res.send("Hi"))` | `server.get("/", \|_req, res\| res.send("Hi"))` |
 | `app.route("/users").get(list).post(create)` | `server.route("/users").get(list).post(create)` |
 | `app.get("/users/:id", ...)` with `req.params.id` | `server.get("/users/:id", ...)` with `req.params["id"]` |
+| `express.Router()`, then `app.use("/todos", router)` | `Router::new()`, then `server.mount("/todos", router)`; see [Routers](#routers) |
 | `throw createError(404, "no such todo")` with `http-errors` | `return Err(HttpError::not_found("no such todo"))` |
 | error middleware `app.use((err, req, res, next) => ...)` | `server.on_error(\|err, req, res\| ...)` |
 | `res.status(201).json(todo)` | `res.status(201).json(&todo)`, where `Todo` derives `Serialize` |
@@ -62,6 +64,7 @@ JSON goes through [serde](https://serde.rs).
 | `await db.query(sql)` in an `async` handler | a blocking query in the handler, after `server.set_handler_threads(128)`; see [Handler threads](#handler-threads) |
 | `res.sendFile(path)` | `res.send_file(path)` |
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
+| `app.get("/admin", requireLogin, adminPage)` | `server.route("/admin").with(require_login).get(admin_page)`; see [Middleware of one route](#middleware-of-one-route) |
 | `app.use("/static", express.static("public"))` | `server.set_static_directory("public")` |
 | `req.session` with `express-session` | `req.session()` after `server.enable_sessions(MemorySessionStore::new(), ttl_secs)` |
 | `res.cookie("user", name, { maxAge: 1800000 })`, `res.clearCookie("user")` | `res.cookie("user", &name).max_age(30 * 60)`, `res.clear_cookie("user")`; see [Cookies](#cookies) |
@@ -84,9 +87,10 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
 - Keep-alive, pipelining, chunked bodies in both directions, streaming responses
 - Static files with `Content-Type`, `ETag` / `304`, single-range `Range` requests and gzip
 - Express-style routing: `server.get`, `server.post`, ..., `server.all` and `server.route`,
-  with parameters `/users/:id` and wildcards `/files/*path`
-- Express-style middleware by path prefix, which passes values of any type to the handler in
-  `req.locals`
+  with parameters `/users/:id` and wildcards `/files/*path`, and routers that a module builds
+  and `server.mount` puts under a prefix
+- Express-style middleware by path prefix or on one route, which passes values of any type to
+  the handler in `req.locals`
 - App-wide state, such as a database pool, that every handler reads with `req.state::<T>()`
 - Handlers and middleware that return `rexpress::Result`, and `HttpError` for answers such as
   `404`
@@ -132,9 +136,9 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 | `basic` | http://127.0.0.1:7878 | Pages, login and logout with a cookie for the page's JavaScript and the client's address, JSON API, NDJSON streaming, static files, sessions stored as JSON files |
 | `react-ssr` | http://127.0.0.1:7879 | React rendered in V8 inside the server, hydration in the browser, sessions in memory |
 | `websocket-chat` | http://127.0.0.1:7881 | Chat in the browser over WebSocket, broadcast to every open tab, online counter |
-| `auth-middleware` | http://127.0.0.1:7880 | Middleware that sends visitors who are not logged in to a login form, account page, name change over a JSON API, request logging, sessions in memory |
+| `auth-middleware` | http://127.0.0.1:7880 | Middleware on the account routes that sends visitors who are not logged in to a login form, account page, name change over a JSON API, request logging, sessions in memory |
 | `http-proxy` | http://127.0.0.1:7882 | An HTTP gate: passes every request on to another server with the HTTP client and prints the exchange |
-| `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list with structs through serde, and tests of every status it answers |
+| `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list: a router in its own module mounted at `/todos`, structs through serde, and tests of every status it answers |
 | `handler-threads` | http://127.0.0.1:7884 | A JSON API on a stand-in database that takes 5 ms a query: handlers wait for it on 128 [handler threads](#handler-threads), and `/health` answers at once |
 
 ```sh
@@ -235,10 +239,50 @@ server.get("/docs/*page", |req, res| {
   matches every path except `/`.
 - With a static directory, only routes without parameters go before the files under `/static/`,
   so a catch-all such as `/*path` does not hide them.
-- Middleware runs before routing, so `req.params` is empty there.
+- A middleware of `use_middleware` runs before routing, so `req.params` is empty there. A
+  [middleware of one route](#middleware-of-one-route) runs after it and sees them.
 - A malformed route panics when it is added, and the message says why: `/users/:id?` (there are
   no optional parameters), `/:file.:ext` (a parameter takes a whole segment), `/files/*path/edit`
   (a wildcard is the last segment).
+
+### Routers
+
+A `Router` holds the routes and middleware of one part of the app, like `express.Router()`. A
+module builds it, and `server.mount` puts it under a prefix:
+
+```rust
+// src/todos.rs
+use rexpress::Router;
+
+pub fn router() -> Router {
+    let mut router = Router::new();
+    router.route("/").get(list).post(create);       // GET and POST /todos
+    router.route("/:id").get(show).delete(remove);  // GET and DELETE /todos/:id
+    router
+}
+
+// src/lib.rs
+server.mount("/todos", todos::router());
+```
+
+- A router has the server's methods for routes and middleware: `get`, ..., `all`, `route` with
+  [`with`](#middleware-of-one-route), `register_handler`, `use_middleware`, and `mount` for a
+  router inside it: `api.mount("/users", users::router())`, then `server.mount("/api", api)`.
+- Its paths go after the prefix: `/` is `/todos`, and `/:id` is `/todos/:id`.
+- The prefix may have parameters, which the handler gets in `req.params` with its own: after
+  `server.mount("/users/:user/posts", posts)`, the router's `/:id` has `req.params["user"]` and
+  `req.params["id"]`, as with `mergeParams` in Express.
+- `req.path` is the whole path, `/todos/7`, as `req.originalUrl` in Express; there is no
+  `req.baseUrl`.
+- `use_middleware` on a router takes a prefix under the router's own:
+  `router.use_middleware("/", log)` on a router mounted at `/admin` runs for `/admin` and every
+  path under it, with a route or not. Such middleware run in the order of the server's
+  `use_middleware` and `mount` calls, and need a prefix without parameters; a
+  [middleware of one route](#middleware-of-one-route) has no such limit.
+- `mount` adds the routes to the server's route table, so a request finds them as fast as a
+  route added with `server.get`.
+- [examples/todo-api](examples/todo-api/src/todos.rs) keeps its routes in a router in
+  `todos.rs`.
 
 ### Shared state
 
@@ -270,7 +314,7 @@ server.get("/hello", |req, res| {
 - `ws.state::<T>()` reads the state in a [WebSocket](#websocket) handler.
 
 A closure can also capture what it needs, in an `Arc`, atomics or a `Mutex`.
-[examples/todo-api](examples/todo-api/src/lib.rs) keeps its list in an `Arc<Mutex<...>>`.
+[examples/todo-api](examples/todo-api/src/todos.rs) keeps its list in an `Arc<Mutex<...>>`.
 
 ```rust
 use std::sync::{
@@ -491,8 +535,49 @@ server.use_middleware("/", |req, res, next| {
   described in [Errors](#errors). The middleware around it goes on after `next.run`, with the
   error status in `res`, so the middleware above that prints each request prints `401` or `500`.
 - [`examples/auth-middleware`](examples/auth-middleware/src/lib.rs) is a complete example: a
-  middleware on `/account` lets `/account/login` through, sends other pages to the login form
-  and answers `401` to API calls, and the handlers use the user it puts into `req.locals`.
+  middleware on the account routes sends visitors to the login form and answers `401` to API
+  calls, and the handlers use the user it puts into `req.locals`.
+
+### Middleware of one route
+
+`route(path).with(middleware)` puts a middleware on the handlers of one route, like
+`app.get("/admin", requireLogin, adminPage)` in Express. It runs only for the requests that the
+route takes, so the login form next to the account pages needs no exception in it:
+
+```rust
+server.route("/account/login").get(login_page).post(login);
+server.route("/account/index").with(require_login).get(account_page);
+server.route("/account/name").with(require_login).post(change_name);
+```
+
+- `with` applies to the handlers added after it, and several `with` run in the order they were
+  added:
+
+  ```rust
+  server
+      .route("/report")
+      .get(show_report)    // anyone reads the report
+      .with(require_login)
+      .put(save_report);   // require_login, then save_report
+
+  server
+      .route("/settings")
+      .with(require_login)
+      .get(show_settings)  // require_login
+      .with(require_admin)
+      .put(save_settings); // require_login, then require_admin
+  ```
+
+  When `require_login` answers itself, such as with `401`, `save_report` does not run. In Express
+  `app.route("/report").get(showReport).all(requireLogin).put(saveReport)` works the same way:
+  the handlers run in order, and `GET` ends in `showReport` before `requireLogin`.
+- It works as a middleware of `use_middleware` does: it calls `next.run(req, res)` or answers
+  itself, and returns nothing or `rexpress::Result`. It runs after those, before the handler.
+- It sees `req.params`, so it can load what the route names, as in
+  `route("/todos/:id").with(load_todo)`.
+- `HEAD` runs the middleware of `get`. `OPTIONS` without its own handler, `404` and `405` do not
+  reach it.
+- A route of a [router](#routers) keeps its middleware when the router is mounted.
 
 ## Errors
 
@@ -714,7 +799,7 @@ server.post("/todos", |req, res| match req.json::<NewTodo>() {
   `"{\"ok\":true}"` in quotes. Ready JSON text goes with `res.json_text(r#"{"ok":true}"#)`.
 - A value that serde cannot turn into JSON, such as a map with keys that are not strings, is a
   bug in the handler: `res.json` panics, and the client gets `500`.
-- [examples/todo-api](examples/todo-api/src/lib.rs) is a whole API with structs in and out.
+- [examples/todo-api](examples/todo-api/src/todos.rs) is a whole API with structs in and out.
 
 Without serde, with `default-features = false`, there are `res.json_text` and the small
 `rexpress::json` module:
@@ -1287,7 +1372,8 @@ server on a real port and against fake servers.
 [rexpress/tests/shutdown.rs](rexpress/tests/shutdown.rs) test handler threads and graceful
 shutdown on a real port. [rexpress/tests/cookies.rs](rexpress/tests/cookies.rs) tests
 `res.cookie` and `req.cookie`, and [rexpress/tests/client_address.rs](rexpress/tests/client_address.rs)
-tests `req.ip()` with and without trusted proxies.
+tests `req.ip()` with and without trusted proxies. [rexpress/tests/routers.rs](rexpress/tests/routers.rs)
+tests routers, `mount` and the middleware of one route.
 
 ## Project layout
 
@@ -1297,7 +1383,7 @@ examples/basic/            pages, JSON API, sessions in JSON files
 examples/react-ssr/        React SSR in V8, sessions in memory
 examples/auth-middleware/  middleware with a login form, sessions in memory
 examples/websocket-chat/   chat over WebSocket with a browser page
-examples/todo-api/         JSON API with structs through serde
+examples/todo-api/         JSON API with structs through serde, its routes in a router
 examples/http-proxy/       HTTP gate in front of another server, with the HTTP client
 examples/handler-threads/  handlers that wait on a slow database, on handler threads
 ```

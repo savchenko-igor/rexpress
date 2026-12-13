@@ -30,13 +30,13 @@ use mio::{Interest, Poll, Token, Waker};
 use crate::{
     error::{ErrorHandler, HttpError, IntoResult, default_error_handler},
     http::{AppState, Request, Response, SameSite},
-    middleware::{Middleware, Next},
+    middleware::{Middleware, MiddlewareFn, Next},
     session::{CookieUpdate, SESSION_COOKIE, SessionStore, Sessions},
     websocket::{self, Event, WebSocket},
 };
 use pool::HandlerPool;
 use proxies::TrustedProxies;
-use routes::Routes;
+use routes::{Endpoint, Routes};
 use worker::Worker;
 
 const STATIC_URL_PREFIX: &str = "/static/";
@@ -226,10 +226,7 @@ impl HttpServer {
         F: Fn(&mut Request, &mut Response, Next<'_>) -> R + Send + Sync + 'static,
         R: IntoResult,
     {
-        let run = Box::new(move |req: &mut Request, res: &mut Response, next: Next<'_>| {
-            middleware(req, res, next).into_result()
-        });
-        self.middleware.push(Middleware::new(prefix, run));
+        self.add_middleware(Middleware::new(prefix, middleware_fn(middleware)));
     }
 
     pub fn register_handler<F, R>(&mut self, method: &str, path: &str, handler: F) -> &mut Self
@@ -237,11 +234,16 @@ impl HttpServer {
         F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
         R: IntoResult,
     {
-        self.add(path, Some(method), handler)
+        self.add_endpoint(path, Some(method), endpoint(Vec::new(), handler));
+        self
     }
 
     pub fn route(&mut self, path: &str) -> Route<'_> {
-        Route { server: self, path: path.to_owned() }
+        Route::new(self, path)
+    }
+
+    pub fn mount(&mut self, prefix: &str, router: Router) {
+        self.add_router(prefix, router);
     }
 
     pub fn on_error<F>(&mut self, handler: F)
@@ -249,15 +251,6 @@ impl HttpServer {
         F: Fn(&HttpError, &mut Request, &mut Response) + Send + Sync + 'static,
     {
         self.on_error = Box::new(handler);
-    }
-
-    fn add<F, R>(&mut self, path: &str, method: Option<&str>, handler: F) -> &mut Self
-    where
-        F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
-        R: IntoResult,
-    {
-        self.routes.add(path, method, Box::new(move |req, res| handler(req, res).into_result()));
-        self
     }
 
     pub fn register_websocket<F>(&mut self, path: &str, handler: F)
@@ -372,9 +365,133 @@ impl HttpServer {
     }
 }
 
+#[derive(Default)]
+pub struct Router {
+    routes: Vec<(String, Option<String>, Endpoint)>,
+    middleware: Vec<Middleware>,
+}
+
+impl Router {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn use_middleware<F, R>(&mut self, prefix: &str, middleware: F)
+    where
+        F: Fn(&mut Request, &mut Response, Next<'_>) -> R + Send + Sync + 'static,
+        R: IntoResult,
+    {
+        self.add_middleware(Middleware::new(prefix, middleware_fn(middleware)));
+    }
+
+    pub fn register_handler<F, R>(&mut self, method: &str, path: &str, handler: F) -> &mut Self
+    where
+        F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
+        R: IntoResult,
+    {
+        self.add_endpoint(path, Some(method), endpoint(Vec::new(), handler));
+        self
+    }
+
+    pub fn route(&mut self, path: &str) -> Route<'_> {
+        Route::new(self, path)
+    }
+
+    pub fn mount(&mut self, prefix: &str, router: Router) {
+        self.add_router(prefix, router);
+    }
+}
+
+trait Routing {
+    fn add_endpoint(&mut self, path: &str, method: Option<&str>, endpoint: Endpoint);
+
+    fn add_middleware(&mut self, middleware: Middleware);
+
+    fn add_router(&mut self, prefix: &str, router: Router) {
+        if routes::check_prefix(prefix) && !router.middleware.is_empty() {
+            panic!(
+                "mount({prefix:?}): a middleware prefix is fixed text, so the router's middleware cannot go under \
+                 a prefix with a parameter; put them on its routes with route(path).with(middleware)"
+            );
+        }
+        for (path, method, endpoint) in router.routes {
+            self.add_endpoint(&join(prefix, &path), method.as_deref(), endpoint);
+        }
+        for middleware in router.middleware {
+            self.add_middleware(middleware.under(prefix));
+        }
+    }
+}
+
+impl Routing for HttpServer {
+    fn add_endpoint(&mut self, path: &str, method: Option<&str>, endpoint: Endpoint) {
+        self.routes.add(path, method, endpoint);
+    }
+
+    fn add_middleware(&mut self, middleware: Middleware) {
+        self.middleware.push(middleware);
+    }
+}
+
+impl Routing for Router {
+    fn add_endpoint(&mut self, path: &str, method: Option<&str>, endpoint: Endpoint) {
+        routes::check(path);
+        self.routes.push((path.to_owned(), method.map(str::to_owned), endpoint));
+    }
+
+    fn add_middleware(&mut self, middleware: Middleware) {
+        self.middleware.push(middleware);
+    }
+}
+
+pub(crate) fn join(prefix: &str, path: &str) -> String {
+    format!("{}/{}", prefix.trim_end_matches('/'), path.trim_start_matches('/'))
+}
+
+fn endpoint<F, R>(middleware: Vec<Middleware>, handler: F) -> Endpoint
+where
+    F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
+    R: IntoResult,
+{
+    Endpoint { middleware, handler: Box::new(move |req, res| handler(req, res).into_result()) }
+}
+
+fn middleware_fn<F, R>(middleware: F) -> MiddlewareFn
+where
+    F: Fn(&mut Request, &mut Response, Next<'_>) -> R + Send + Sync + 'static,
+    R: IntoResult,
+{
+    Arc::new(move |req: &mut Request, res: &mut Response, next: Next<'_>| middleware(req, res, next).into_result())
+}
+
 pub struct Route<'a> {
-    server: &'a mut HttpServer,
+    target: &'a mut dyn Routing,
     path: String,
+    middleware: Vec<Middleware>,
+}
+
+impl<'a> Route<'a> {
+    fn new(target: &'a mut dyn Routing, path: &str) -> Self {
+        Self { target, path: path.to_owned(), middleware: Vec::new() }
+    }
+
+    pub fn with<F, R>(mut self, middleware: F) -> Self
+    where
+        F: Fn(&mut Request, &mut Response, Next<'_>) -> R + Send + Sync + 'static,
+        R: IntoResult,
+    {
+        self.middleware.push(Middleware::new("", middleware_fn(middleware)));
+        self
+    }
+
+    fn add<F, R>(self, method: Option<&str>, handler: F) -> Self
+    where
+        F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
+        R: IntoResult,
+    {
+        self.target.add_endpoint(&self.path, method, endpoint(self.middleware.clone(), handler));
+        self
+    }
 }
 
 macro_rules! method_shorthands {
@@ -387,7 +504,22 @@ macro_rules! method_shorthands {
                     F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
                     R: IntoResult,
                 {
-                    self.add(path, $method, handler)
+                    self.add_endpoint(path, $method, endpoint(Vec::new(), handler));
+                    self
+                }
+            )*
+        }
+
+        impl Router {
+            $(
+                $(#[$doc])*
+                pub fn $name<F, R>(&mut self, path: &str, handler: F) -> &mut Self
+                where
+                    F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
+                    R: IntoResult,
+                {
+                    self.add_endpoint(path, $method, endpoint(Vec::new(), handler));
+                    self
                 }
             )*
         }
@@ -400,8 +532,7 @@ macro_rules! method_shorthands {
                     F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
                     R: IntoResult,
                 {
-                    self.server.add(&self.path, $method, handler);
-                    self
+                    self.add($method, handler)
                 }
             )*
         }

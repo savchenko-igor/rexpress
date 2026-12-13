@@ -17,7 +17,7 @@ JSON goes through [serde](https://serde.rs).
 - [Routing](#routing): `server.get("/users/:id", ...)`, [route parameters](#route-parameters),
   [routers](#routers) for parts of the app, [shared state](#shared-state)
 - [Request](#request) and [Response](#response): what a handler reads and sends,
-  [cookies](#cookies)
+  [cookies](#cookies), [redirects](#redirects)
 - [Middleware](#middleware): code that runs before handlers, such as a login check, and
   [middleware of one route](#middleware-of-one-route)
 - [Errors](#errors): `?`, `HttpError` and `on_error`
@@ -70,6 +70,8 @@ JSON goes through [serde](https://serde.rs).
 | `connect-history-api-fallback` for a single-page app | `server.serve_static("/", "dist").fallback("index.html")`; see [Single-page apps](#single-page-apps) |
 | `req.session` with `express-session` | `req.session()` after `server.enable_sessions(MemorySessionStore::new(), ttl_secs)` |
 | `res.cookie("user", name, { maxAge: 1800000 })`, `res.clearCookie("user")` | `res.cookie("user", &name).max_age(30 * 60)`, `res.clear_cookie("user")`; see [Cookies](#cookies) |
+| `res.redirect("/login")` sends `302` | `res.redirect("/login")` sends `303`; see [Redirects](#redirects) |
+| `res.redirect(301, "/new")` | `res.redirect_with(301, "/new")` |
 | `res.locals.user = user` in a middleware | `req.locals.insert("user", user)`, then `req.locals.get::<User>("user")`; see [Middleware](#middleware) |
 | a database pool shared by the handlers, or `app.locals` | `server.set_state(pool)`, then `req.state::<Pool>()`; see [Shared state](#shared-state) |
 | `req.ip` with `app.set("trust proxy", "loopback")` | `req.ip()` with `server.set_trusted_proxies(["127.0.0.1"])`; see [Behind a proxy](#behind-a-proxy) |
@@ -380,7 +382,8 @@ The handler gets `res`, a response with status `200` and no body, and fills it i
 | `res.json(&value)`, `res.json_text(text)` | Send a struct or any other `Serialize` value as JSON, or ready JSON text; see [JSON](#json) |
 | `res.send_file(path)` | Sends the file at `path` with a `Content-Type` from its extension, `ETag`, `Last-Modified`, `Range` support and gzip; returns `io::Result<()>` |
 | `res.stream(chunks)` | Sends a body from an iterator of strings or byte vectors; the iterator must be `Send` |
-| `res.redirect(location)` | Sends `303 See Other` with a `Location` header |
+| `res.redirect(location)` | Sends `303 See Other` with a `Location` header and no body; see [Redirects](#redirects) |
+| `res.redirect_with(status, location)` | The same with another status, like `res.redirect(301, url)` in Express |
 
 `status`, `content_type`, `set_header`, `append_header` and `remove_header` return `res`, so
 calls chain: `res.status(201).json(&todo)`. A handler that sets no body sends the status with an
@@ -393,8 +396,6 @@ answer to `HEAD` that has no body, as a proxy needs. rexpress also writes `Date`
 `Server: rexpress`, unless the app sets its own.
 
 ```rust
-server.get("/old", |_req, res| res.redirect("/new"));
-
 server.get("/users.csv", |_req, res| {
     res.content_type("text/csv; charset=utf-8")
         .set_header("Content-Disposition", "attachment; filename=\"users.csv\"")
@@ -465,6 +466,36 @@ server.post("/theme/reset", |_req, res| {
   domain, panics, and the client gets `500`.
 - There are no signed cookies, like those of `cookie-parser` with a secret. Data that the client
   must not change belongs in the [session](#sessions).
+
+### Redirects
+
+`res.redirect(location)` sends `303 See Other` with a `Location` header and an empty body.
+`res.redirect_with(status, location)` sends another status, like `res.redirect(301, url)` in
+Express:
+
+```rust
+server.get("/old", |_req, res| res.redirect_with(301, "/new"));
+
+server.post("/settings", |req, res| {
+    let theme = req.form().remove("theme").unwrap_or_default();
+    res.cookie("theme", &theme);
+    res.redirect("/settings"); // the browser loads the page again with GET
+});
+```
+
+| Status | When |
+|---|---|
+| `301` or `308` | The address moved for good: browsers and search engines remember the new one |
+| `302` or `307` | The address is elsewhere for a while |
+| `303` | After a form `POST`: the browser loads the next page with `GET` |
+| `307` or `308` | The method and the body must stay, as for an API that takes `POST` or `PUT` |
+
+- `res.redirect` sends `303`, not `302` as in Express. After a form `POST`, the browser must load
+  the next page with `GET`, and `303 See Other` means exactly that. `302 Found` leaves the method
+  to the client: browsers turn a `POST` into `GET`, but repeat a `PUT` or a `DELETE` from `fetch`
+  at the new address. `301` also turns a `POST` into `GET`, so an API that moved needs `308`.
+- `res.redirect_with` takes `301`, `302`, `303`, `307` and `308`, the statuses that browsers
+  follow. Another status, such as `200` or `304`, panics, and the client gets `500`.
 
 ## Middleware
 

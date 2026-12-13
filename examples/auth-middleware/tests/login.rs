@@ -34,6 +34,13 @@ fn account_pages_send_a_visitor_to_the_login_form() {
 }
 
 #[test]
+fn account_moved_for_good_to_the_account_page() {
+    let res = TestClient::new(app()).get("/account").send();
+    res.expect_status(301).expect_header("location", "/account/index");
+    assert!(res.body().is_empty());
+}
+
+#[test]
 fn the_account_api_without_a_login_is_401() {
     let res = TestClient::new(app()).post("/account/changeName").json_text(r#"{"name":"Eve"}"#).send();
     res.expect_status(401);

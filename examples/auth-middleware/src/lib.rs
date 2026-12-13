@@ -74,7 +74,7 @@ pub fn app() -> HttpServer {
     server.use_middleware("/", log_request);
 
     server.get("/", |_req, res| res.html(HOME_PAGE));
-    server.get("/account", |_req, res| res.redirect(ACCOUNT_PATH));
+    server.get("/account", |_req, res| res.redirect_with(301, ACCOUNT_PATH));
     server.route(LOGIN_PATH).get(login_page).post(login);
 
     server.route(ACCOUNT_PATH).with(require_login).get(account_page);

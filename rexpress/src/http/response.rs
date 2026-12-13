@@ -210,7 +210,15 @@ impl Response {
     }
 
     pub fn redirect(&mut self, location: &str) {
-        self.status = 303;
+        self.redirect_with(303, location);
+    }
+
+    pub fn redirect_with(&mut self, status: u16, location: &str) {
+        assert!(
+            matches!(status, 301 | 302 | 303 | 307 | 308),
+            "res.redirect_with: {status} is not a redirect; use 301, 302, 303, 307 or 308"
+        );
+        self.status = status;
         self.set_header("Location", location);
         self.content_type = None;
         self.body = Body::Empty;
@@ -369,6 +377,29 @@ mod tests {
         assert_eq!(res.headers.len(), 1, "the type is not a second header");
         res.remove_header("Content-Type");
         assert_eq!(res.header("content-type"), None);
+    }
+
+    #[test]
+    fn redirect_sends_303_and_redirect_with_the_status_given() {
+        let mut res = Response::new();
+        res.set_header("Location", "/a").html("<p>moved</p>");
+        res.redirect("/login");
+        assert_eq!((res.status, res.header("location"), res.content_type.as_deref()), (303, Some("/login"), None));
+        assert!(matches!(res.body, Body::Empty));
+        assert_eq!(res.headers.len(), 1, "one Location header");
+
+        for status in [301, 302, 303, 307, 308] {
+            res.redirect_with(status, "/new");
+            assert_eq!((res.status, res.header("location")), (status, Some("/new")));
+        }
+    }
+
+    #[test]
+    fn redirect_with_a_status_that_is_not_a_redirect_panics() {
+        for status in [200, 300, 304, 404] {
+            let caught = std::panic::catch_unwind(|| Response::new().redirect_with(status, "/new"));
+            assert!(caught.is_err(), "{status}");
+        }
     }
 
     #[test]

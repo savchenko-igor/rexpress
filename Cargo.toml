@@ -8,6 +8,7 @@ members = [
     "examples/todo-api",
     "examples/http-proxy",
     "examples/handler-threads",
+    "examples/spa",
 ]
 resolver = "3"
 

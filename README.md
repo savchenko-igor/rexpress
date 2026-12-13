@@ -10,7 +10,7 @@ JSON goes through [serde](https://serde.rs).
 **Start**
 - [Highlights](#highlights) and [Features](#features): what rexpress is and does
 - [Quick start](#quick-start): a server in a few lines
-- [Examples](#examples): seven apps to run and read
+- [Examples](#examples): eight apps to run and read
 - [Dependencies](#dependencies)
 
 **Writing an app**
@@ -24,7 +24,8 @@ JSON goes through [serde](https://serde.rs).
 - [WebSocket](#websocket)
 - [JSON](#json): structs in and out through serde
 - [HTTP client](#http-client): requests to other services, [its errors](#errors-of-the-client)
-- [Static files](#static-files)
+- [Static files](#static-files): [several directories](#several-directories), [caching](#caching),
+  [single-page apps](#single-page-apps)
 - [Sessions](#sessions): [your own store](#custom-session-store), [locking](#locking)
 
 **Running it**
@@ -65,7 +66,8 @@ JSON goes through [serde](https://serde.rs).
 | `res.sendFile(path)` | `res.send_file(path)` |
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
 | `app.get("/admin", requireLogin, adminPage)` | `server.route("/admin").with(require_login).get(admin_page)`; see [Middleware of one route](#middleware-of-one-route) |
-| `app.use("/static", express.static("public"))` | `server.set_static_directory("public")` |
+| `app.use("/assets", express.static("public", { maxAge: "1d" }))` | `server.serve_static("/assets", "public").max_age(24 * 60 * 60)`; see [Static files](#static-files) |
+| `connect-history-api-fallback` for a single-page app | `server.serve_static("/", "dist").fallback("index.html")`; see [Single-page apps](#single-page-apps) |
 | `req.session` with `express-session` | `req.session()` after `server.enable_sessions(MemorySessionStore::new(), ttl_secs)` |
 | `res.cookie("user", name, { maxAge: 1800000 })`, `res.clearCookie("user")` | `res.cookie("user", &name).max_age(30 * 60)`, `res.clear_cookie("user")`; see [Cookies](#cookies) |
 | `res.locals.user = user` in a middleware | `req.locals.insert("user", user)`, then `req.locals.get::<User>("user")`; see [Middleware](#middleware) |
@@ -85,7 +87,8 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
 - Handler threads for handlers that wait on a database or another service, while the workers go
   on serving other connections
 - Keep-alive, pipelining, chunked bodies in both directions, streaming responses
-- Static files with `Content-Type`, `ETag` / `304`, single-range `Range` requests and gzip
+- Static files from several directories under any prefixes, with `Content-Type`, `ETag` / `304`,
+  single-range `Range` requests, gzip, `max-age` and a fallback page for single-page apps
 - Express-style routing: `server.get`, `server.post`, ..., `server.all` and `server.route`,
   with parameters `/users/:id` and wildcards `/files/*path`, and routers that a module builds
   and `server.mount` puts under a prefix
@@ -140,6 +143,7 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 | `http-proxy` | http://127.0.0.1:7882 | An HTTP gate: passes every request on to another server with the HTTP client and prints the exchange |
 | `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list: a router in its own module mounted at `/todos`, structs through serde, and tests of every status it answers |
 | `handler-threads` | http://127.0.0.1:7884 | A JSON API on a stand-in database that takes 5 ms a query: handlers wait for it on 128 [handler threads](#handler-threads), and `/health` answers at once |
+| `spa` | http://127.0.0.1:7885 | A single-page app: pages drawn in the browser at their own addresses, `index.html` for any of them on reload, files that the browser keeps for an hour, and a JSON API |
 
 ```sh
 cargo run -p basic
@@ -147,6 +151,7 @@ cargo run -p auth-middleware
 cargo run -p websocket-chat
 cargo run -p todo-api
 cargo run -p handler-threads
+cargo run -p spa
 cargo run -p http-proxy -- http://127.0.0.1:7878  # in front of basic; --verbose prints headers and bodies
 ```
 
@@ -203,7 +208,7 @@ server.get("/users/:id", show_user);                      // a parameter: req.pa
   rexpress answers with `204` and an `Allow` header listing the methods of the routes that
   match the path, or with `404` for an unknown path.
 - A path that routes match, but not with this method, gets `405` with an `Allow` header. An
-  unknown path gets `404`, using `404.html` from the static directory if there is one.
+  unknown path gets `404`, using `404.html` from the first static directory that has one.
 - Routes are case-sensitive: `/Users` does not match `/users`. Express ignores case by default.
 
 ### Route parameters
@@ -237,8 +242,8 @@ server.get("/docs/*page", |req, res| {
   `/users/:id`, as in Express.
 - A wildcard takes one segment or more: `/files/*path` does not match `/files`, and `/*path`
   matches every path except `/`.
-- With a static directory, only routes without parameters go before the files under `/static/`,
-  so a catch-all such as `/*path` does not hide them.
+- Routes without parameters go before [static files](#several-directories), and routes with
+  parameters after them, so a catch-all such as `/*path` does not hide the files.
 - A middleware of `use_middleware` runs before routing, so `req.params` is empty there. A
   [middleware of one route](#middleware-of-one-route) runs after it and sees them.
 - A malformed route panics when it is added, and the message says why: `/users/:id?` (there are
@@ -419,7 +424,7 @@ server.get("/numbers", |_req, res| {
 
 `200` responses with a `text/*`, JSON, JavaScript, XML or SVG content type are compressed with
 gzip when the client accepts it and the body is 512 bytes to 16 MiB (files sent with
-`res.send_file` or from the static directory: up to 1 MiB), unless the response already has
+`res.send_file` or from a static directory: up to 1 MiB), unless the response already has
 `Content-Encoding` or gzip does not make it smaller. Streamed bodies are sent as they are.
 
 ### Cookies
@@ -944,22 +949,87 @@ curl -i http://127.0.0.1:7882/api/status
 ## Static files
 
 ```rust
-server.set_static_directory(concat!(env!("CARGO_MANIFEST_DIR"), "/static"));
+server.serve_static("/static", concat!(env!("CARGO_MANIFEST_DIR"), "/static"));
 ```
+
+`serve_static(prefix, dir)` serves the files of `dir` under `prefix`, like
+`app.use(prefix, express.static(dir))`. `set_static_directory(dir)` is short for
+`serve_static("/static", dir)`.
 
 - Files are served under `/static/...` with a `Content-Type` based on the extension,
   `ETag` / `304`, single-range `Range` requests and gzip. A directory URL serves its
   `index.html`.
+- `GET` and `HEAD` get the file; other methods get `405` with `Allow: GET, HEAD, OPTIONS`.
 - `..` segments get `400` (see [Routing](#routing)); file names starting with `.` and symbolic
   links that lead out of the directory get `404`.
 - A middleware on a part of the static directory, such as `/static/private`, protects every
   file under it.
-- `404.html` from this directory is used as the 404 page.
-- `set_static_directory` panics if the directory does not exist or is not a directory; the
+- An unknown path gets `404.html` from the first directory that has one.
+- `serve_static` panics if the directory does not exist or is not a directory; the
   message shows the path, and for a missing directory also the current directory. A relative
   path is resolved from the current directory. `CARGO_MANIFEST_DIR` is handy during
   development, but it is the absolute source path on the build machine, so a deployed binary
   takes the path at runtime, for example from an argument or an environment variable.
+- The prefix is fixed text: `serve_static("/users/:id", dir)` panics.
+
+### Several directories
+
+```rust
+server.serve_static("/assets", "dist/assets");
+server.serve_static("/", "public");
+server.serve_static("/", "uploads");
+```
+
+- Directories are tried in the order of the calls, as in Express: `/logo.png` comes from
+  `public`, or from `uploads` if `public` does not have it.
+- A `GET` request goes to the first of these that answers it:
+  1. a route without parameters, such as `/about`;
+  2. a file;
+  3. a route with parameters or a wildcard, such as `/users/:id` or `/*path`;
+  4. the [fallback page](#single-page-apps);
+  5. `404`.
+- Under a prefix other than `/`, a path that is not a file gets `404`, and routes with
+  parameters do not see it: `/assets/missing.js` gets `404` even with a route `/*path`. The
+  prefix itself without the last `/`, `/assets`, goes to the routes.
+
+### Caching
+
+```rust
+server.serve_static("/assets", "dist/assets").max_age(365 * 24 * 60 * 60);
+```
+
+- `.max_age(secs)` sends `Cache-Control: public, max-age=secs`, like the `maxAge` option of
+  `express.static`: the browser keeps the file and does not ask for it until then.
+- Without it the files have `Cache-Control: no-cache`: the browser asks every time and gets
+  `304` with no body if the file has not changed.
+- A year suits files whose names change with their contents, such as `index-3f2a1c.js` from
+  Vite. For other files take minutes or hours.
+
+### Single-page apps
+
+```rust
+server.get("/api/notes", list_notes);
+server.serve_static("/assets", "dist/assets").max_age(365 * 24 * 60 * 60);
+server.serve_static("/", "dist").fallback("index.html");
+```
+
+A single-page app draws its pages in the browser, at addresses such as `/notes/2`. On a reload
+the browser asks the server for `/notes/2`, and `.fallback("index.html")` answers with
+`index.html`, like `connect-history-api-fallback` in Express. The app then draws the page.
+
+- The fallback answers a `GET` or `HEAD` request that no file and no route took, that asks for a
+  page (its `Accept` has `text/html` or `*/*` and does not start with `application/json`), and
+  whose last segment has no `.`: `/notes/2` gets `index.html`, and `/missing.js` gets `404`.
+- The page refers to its files by absolute paths, such as `/assets/app.js`: at `/notes/2`, the
+  relative `assets/app.js` would be `/notes/assets/app.js`.
+- `fetch` sends `Accept: */*`, so a missing API path would get the page too. The example's
+  `fetch` sends `Accept: application/json`.
+- A fallback under a prefix answers only under it:
+  `serve_static("/admin", "admin").fallback("index.html")` answers `/admin/users/7`, not
+  `/users/7`.
+- `fallback` panics if the file is not in the directory.
+
+The [spa](examples/spa/src/lib.rs) example is such an app: `cargo run -p spa`.
 
 A handler sends a single file with `res.send_file`. A page template is read like any file, as
 with `fs.readFileSync` in Node.js, or compiled into the binary with `include_str!`:
@@ -1359,6 +1429,8 @@ The tests of the examples:
   proxy to a fake upstream on a `TcpListener`, which records what reaches it.
 - [examples/handler-threads/tests/api.rs](examples/handler-threads/tests/api.rs): the API on the
   stand-in database, and a query that waits for a free connection.
+- [examples/spa/tests/spa.rs](examples/spa/tests/spa.rs): `index.html` at every address of the
+  app, files with `max-age`, and the API that answers with JSON, not with the page.
 - [examples/react-ssr/tests/ssr.rs](examples/react-ssr/tests/ssr.rs): the page that React renders
   in V8, and the visit counter. On recent Intel and AMD CPUs, V8 runs only in the thread that set
   it up and in threads started from it afterwards. The test harness starts its threads earlier,
@@ -1373,7 +1445,9 @@ server on a real port and against fake servers.
 shutdown on a real port. [rexpress/tests/cookies.rs](rexpress/tests/cookies.rs) tests
 `res.cookie` and `req.cookie`, and [rexpress/tests/client_address.rs](rexpress/tests/client_address.rs)
 tests `req.ip()` with and without trusted proxies. [rexpress/tests/routers.rs](rexpress/tests/routers.rs)
-tests routers, `mount` and the middleware of one route.
+tests routers, `mount` and the middleware of one route, and
+[rexpress/tests/static_files.rs](rexpress/tests/static_files.rs) tests `serve_static`: several
+directories, their order with routes, `max_age` and the fallback page.
 
 ## Project layout
 
@@ -1386,6 +1460,7 @@ examples/websocket-chat/   chat over WebSocket with a browser page
 examples/todo-api/         JSON API with structs through serde, its routes in a router
 examples/http-proxy/       HTTP gate in front of another server, with the HTTP client
 examples/handler-threads/  handlers that wait on a slow database, on handler threads
+examples/spa/              single-page app with routes in the browser, cached files, JSON API
 ```
 
 In each example `src/lib.rs` builds the app, `src/main.rs` starts it, and `tests/` tests it.

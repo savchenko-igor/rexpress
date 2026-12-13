@@ -12,11 +12,10 @@ mod worker;
 use std::{
     any::Any,
     collections::{BTreeSet, HashMap},
-    fs,
     net::SocketAddr,
     num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, AtomicUsize},
@@ -37,9 +36,11 @@ use crate::{
 use pool::HandlerPool;
 use proxies::TrustedProxies;
 use routes::{Endpoint, Routes};
+use static_files::{Mount, Mounts};
+pub use static_files::StaticFiles;
 use worker::Worker;
 
-const STATIC_URL_PREFIX: &str = "/static/";
+const STATIC_URL_PREFIX: &str = "/static";
 
 const LISTENER: Token = Token(0);
 const WAKER: Token = Token(1);
@@ -98,7 +99,7 @@ struct Shared {
     routes: Routes,
     websockets: HashMap<String, websocket::Handler>,
     middleware: Vec<Middleware>,
-    static_dir: Option<Arc<Path>>,
+    statics: Mounts,
     sessions: Option<Arc<Sessions>>,
     trusted_proxies: TrustedProxies,
     state: Arc<AppState>,
@@ -135,7 +136,7 @@ pub struct HttpServer {
     routes: Routes,
     websockets: HashMap<String, websocket::Handler>,
     middleware: Vec<Middleware>,
-    static_dir: Option<PathBuf>,
+    statics: Vec<Mount>,
     sessions: Option<Sessions>,
     trusted_proxies: TrustedProxies,
     state: AppState,
@@ -157,7 +158,7 @@ impl HttpServer {
             routes: Routes::default(),
             websockets: HashMap::new(),
             middleware: Vec::new(),
-            static_dir: None,
+            statics: Vec::new(),
             sessions: None,
             trusted_proxies: TrustedProxies::default(),
             state: AppState::default(),
@@ -261,17 +262,12 @@ impl HttpServer {
     }
 
     pub fn set_static_directory(&mut self, dir: impl AsRef<Path>) {
-        let dir = dir.as_ref();
-        let resolved = fs::canonicalize(dir).unwrap_or_else(|e| {
-            let cwd = std::env::current_dir()
-                .map(|d| d.display().to_string())
-                .unwrap_or_else(|_| "?".to_owned());
-            panic!("static directory {} not found (current directory: {cwd}): {e}", dir.display())
-        });
-        if !resolved.is_dir() {
-            panic!("static directory {} is not a directory", resolved.display());
-        }
-        self.static_dir = Some(resolved);
+        self.serve_static(STATIC_URL_PREFIX, dir);
+    }
+
+    pub fn serve_static(&mut self, prefix: &str, dir: impl AsRef<Path>) -> StaticFiles<'_> {
+        self.statics.push(Mount::new(prefix, dir.as_ref()));
+        StaticFiles::new(self.statics.last_mut().expect("a directory was just added"))
     }
 
     fn into_shared(self, wakers: Vec<Waker>) -> Shared {
@@ -280,7 +276,7 @@ impl HttpServer {
             routes: self.routes,
             websockets: self.websockets,
             middleware: self.middleware,
-            static_dir: self.static_dir.map(Arc::from),
+            statics: Mounts::new(self.statics),
             sessions: self.sessions.map(Arc::new),
             trusted_proxies: self.trusted_proxies,
             state: Arc::new(self.state),
@@ -333,10 +329,7 @@ impl HttpServer {
             if workers > 1 { " (SO_REUSEPORT)" } else { "" },
             if threads > 0 { format!(" and {threads} handler thread(s)") } else { String::new() }
         );
-        match &shared.static_dir {
-            Some(dir) => eprintln!("static files: {} -> {STATIC_URL_PREFIX}", dir.display()),
-            None => eprintln!("static files: off (see set_static_directory)"),
-        }
+        shared.statics.log();
 
         let mut loops = loops.into_iter().enumerate();
         let (_, (main_poll, main_listener)) = loops.next().expect("at least one worker");
@@ -613,10 +606,6 @@ fn allowed(allow: String) -> Response {
     Response::with_status(204).with_header("Allow", allow)
 }
 
-fn not_found(static_dir: Option<&Path>) -> Response {
-    let page = static_dir.and_then(|dir| fs::read_to_string(dir.join("404.html")).ok());
-    Response::with_html(404, page.unwrap_or_else(|| "<!doctype html><h1>404 Not Found</h1>".to_owned()))
-}
 
 #[cfg(test)]
 mod tests {

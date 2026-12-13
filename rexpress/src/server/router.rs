@@ -1,12 +1,12 @@
-use std::{mem, path::Path, sync::Arc};
+use std::{mem, sync::Arc};
 
 use super::{
-    STATIC_URL_PREFIX, Shared, allow_header, allowed, method_not_allowed, negotiate, not_found, respond,
-    routes::Lookup, static_files,
+    Shared, allow_header, allowed, method_not_allowed, negotiate, respond,
+    routes::{Endpoint, Lookup},
 };
 use crate::{
     error::run_guarded,
-    http::{Request, Response},
+    http::{Params, Request, Response},
     middleware::Next,
     websocket,
 };
@@ -43,49 +43,42 @@ impl Shared {
             };
         }
 
-        let patterns = self.static_target(&request.path).is_none();
-        match self.routes.find(&request.path, &request.method, patterns) {
-            Lookup::Found(endpoint, params) => {
-                request.params = params;
-                let on_error = &*self.on_error;
-                let handler = |req: &mut Request, res: &mut Response| {
-                    run_guarded(on_error, req, res, &endpoint.handler);
-                };
-                return Next::new(&endpoint.middleware, &handler, on_error).run(request, res);
-            }
+        let exact = match self.routes.find(&request.path, &request.method, false) {
+            Lookup::Found(endpoint, params) => return self.run_endpoint(endpoint, params, request, res),
+            other => other,
+        };
+        let get = matches!(request.method.as_str(), "GET" | "HEAD");
+        if get && let Some(file) = self.statics.serve(&request.path) {
+            return res.adopt(file);
+        }
+        let owned = self.statics.owns(&request.path);
+        let lookup = if owned { exact } else { self.routes.find(&request.path, &request.method, true) };
+        match lookup {
+            Lookup::Found(endpoint, params) => return self.run_endpoint(endpoint, params, request, res),
             Lookup::WrongMethod(allow) if request.method == "OPTIONS" => return res.adopt(allowed(allow)),
             Lookup::WrongMethod(allow) => return res.adopt(method_not_allowed(allow)),
             Lookup::Missing => {}
         }
-
-        if request.method == "OPTIONS" {
-            return res.adopt(self.options(request));
+        if !get && (owned || self.statics.has_file(&request.path)) {
+            let allow = "GET, HEAD, OPTIONS".to_owned();
+            return res.adopt(if request.method == "OPTIONS" { allowed(allow) } else { method_not_allowed(allow) });
         }
-
-        if let Some((dir, rest)) = self.static_target(&request.path) {
-            return res.adopt(match request.method.as_str() {
-                "GET" | "HEAD" => static_files::serve(dir, rest),
-                _ => method_not_allowed("GET, HEAD, OPTIONS".to_owned()),
-            });
+        if request.method == "OPTIONS" && request.path == "*" {
+            return res.adopt(allowed(allow_header(self.routes.method_names().into_iter().chain(["GET"]))));
         }
-
-        res.adopt(not_found(self.static_dir.as_deref()));
+        if get && let Some(page) = self.statics.fallback(request) {
+            return res.adopt(page);
+        }
+        res.adopt(self.statics.not_found());
     }
 
-    fn options(&self, request: &Request) -> Response {
-        let allow = if request.path == "*" {
-            allow_header(self.routes.method_names().into_iter().chain(["GET"]))
-        } else if self.static_target(&request.path).is_some() {
-            "GET, HEAD, OPTIONS".to_owned()
-        } else {
-            return not_found(self.static_dir.as_deref());
+    fn run_endpoint(&self, endpoint: &Endpoint, params: Params, request: &mut Request, res: &mut Response) {
+        request.params = params;
+        let on_error = &*self.on_error;
+        let handler = |req: &mut Request, res: &mut Response| {
+            run_guarded(on_error, req, res, &endpoint.handler);
         };
-        allowed(allow)
-    }
-
-    fn static_target<'a>(&'a self, path: &'a str) -> Option<(&'a Path, &'a str)> {
-        let dir = self.static_dir.as_deref()?;
-        Some((dir, path.strip_prefix(STATIC_URL_PREFIX)?))
+        Next::new(&endpoint.middleware, &handler, on_error).run(request, res);
     }
 }
 

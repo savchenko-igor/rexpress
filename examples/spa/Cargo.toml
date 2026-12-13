@@ -1,0 +1,10 @@
+[package]
+name = "spa"
+description = "Example: a single-page app with routes in the browser, cached assets and a JSON API"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }
+serde.workspace = true

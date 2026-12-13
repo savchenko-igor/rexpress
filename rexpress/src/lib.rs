@@ -13,7 +13,7 @@ pub mod websocket;
 pub use error::{HttpError, IntoResult, Result};
 pub use http::{Cookie, Request, Response, SameSite, SendBody, html_escape};
 pub use middleware::Next;
-pub use server::{HttpServer, Route, Router};
+pub use server::{HttpServer, Route, Router, StaticFiles};
 pub use session::{MemorySessionStore, Session, SessionHandle, SessionStore, SessionValues, StoreError};
 pub use websocket::WebSocket;
 

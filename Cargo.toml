@@ -10,11 +10,12 @@ members = [
     "examples/handler-threads",
     "examples/spa",
     "examples/uploads",
+    "examples/webdav",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 
 [workspace.dependencies]

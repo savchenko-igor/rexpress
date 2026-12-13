@@ -510,6 +510,14 @@ impl<'a> Route<'a> {
         self
     }
 
+    pub fn method<F, R>(self, method: &str, handler: F) -> Self
+    where
+        F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
+        R: IntoResult,
+    {
+        self.add(Some(method), handler)
+    }
+
     fn add<F, R>(self, method: Option<&str>, handler: F) -> Self
     where
         F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,

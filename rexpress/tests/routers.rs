@@ -128,6 +128,29 @@ fn route_middleware_runs_before_the_handlers_added_after_it() {
 }
 
 #[test]
+fn a_method_without_a_shorthand_gets_the_middleware_and_the_body_limit_of_its_route() {
+    let mut server = HttpServer::new("127.0.0.1:0");
+    server
+        .route("/files/:name")
+        .with(require_user)
+        .max_body_size(8)
+        .get(echo)
+        .method("PROPFIND", |req, res| {
+            let user = req.locals.get::<String>("user").unwrap();
+            res.status(207).text(format!("{user} asked for {}", req.params["name"]));
+        });
+    let client = TestClient::new(server);
+
+    client.request("PROPFIND", "/files/a.txt").send().expect_status(401);
+    let found = client.request("PROPFIND", "/files/a.txt").header("X-User", "ann").send();
+    found.expect_status(207);
+    assert_eq!(found.text(), "ann asked for a.txt");
+    client.request("PROPFIND", "/files/a.txt").header("X-User", "ann").body("123456789").send().expect_status(413);
+    client.options("/files/a.txt").send().expect_header("allow", "GET, HEAD, OPTIONS, PROPFIND");
+    client.request("MKCOL", "/files/a.txt").send().expect_status(405);
+}
+
+#[test]
 fn head_runs_the_middleware_of_get_and_404_405_and_options_do_not_reach_it() {
     let log = Log::default();
     let mut server = HttpServer::new("127.0.0.1:0");

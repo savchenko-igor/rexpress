@@ -1,3 +1,4 @@
+mod basic_auth;
 mod cors;
 mod headers;
 mod logger;
@@ -10,6 +11,7 @@ use crate::{
     http::{Request, Response},
 };
 
+pub use basic_auth::{BasicAuth, basic_auth};
 pub use cors::{Cors, cors};
 pub use headers::{content_security_policy, hsts, security_headers};
 pub use logger::logger;

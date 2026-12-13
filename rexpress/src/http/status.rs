@@ -7,6 +7,7 @@ pub(crate) fn reason_phrase(status: u16) -> &'static str {
         202 => "Accepted",
         204 => "No Content",
         206 => "Partial Content",
+        207 => "Multi-Status",
         301 => "Moved Permanently",
         302 => "Found",
         303 => "See Other",
@@ -30,6 +31,8 @@ pub(crate) fn reason_phrase(status: u16) -> &'static str {
         416 => "Range Not Satisfiable",
         417 => "Expectation Failed",
         422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
         426 => "Upgrade Required",
         428 => "Precondition Required",
         429 => "Too Many Requests",
@@ -40,6 +43,7 @@ pub(crate) fn reason_phrase(status: u16) -> &'static str {
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         505 => "HTTP Version Not Supported",
+        507 => "Insufficient Storage",
         _ => "Unknown",
     }
 }
@@ -58,6 +62,12 @@ mod tests {
             assert_ne!(reason_phrase(status), "Unknown", "{status}");
         }
         assert_eq!(reason_phrase(299), "Unknown");
+    }
+
+    #[test]
+    fn webdav_statuses_have_their_phrases() {
+        let phrases = [207, 423, 424, 507].map(reason_phrase);
+        assert_eq!(phrases, ["Multi-Status", "Locked", "Failed Dependency", "Insufficient Storage"]);
     }
 
     #[test]

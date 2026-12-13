@@ -2,7 +2,9 @@ use std::{fs, panic, thread, time::Duration};
 
 use rexpress::{
     HttpServer,
-    middleware::{Cors, content_security_policy, cors, hsts, logger, rate_limit, security_headers},
+    middleware::{
+        BasicAuth, Cors, basic_auth, content_security_policy, cors, hsts, logger, rate_limit, security_headers,
+    },
     testing::{TestClient, TestResponse},
 };
 
@@ -232,4 +234,40 @@ fn mistakes_in_bundled_middleware_panic_at_startup() {
     );
     assert_eq!(panic_message(|| _ = rate_limit(0, 60)), "rate_limit: the limit and the window must be above 0");
     assert_eq!(panic_message(|| _ = rate_limit(10, 0)), "rate_limit: the limit and the window must be above 0");
+    assert_eq!(
+        panic_message(|| _ = basic_auth(BasicAuth::new("Files"))),
+        r#"basic_auth: add a user or a check, such as BasicAuth::new("Files").user("ann", "secret")"#
+    );
+}
+
+#[test]
+fn basic_auth_asks_for_a_user_and_lets_the_right_one_in() {
+    let mut server = HttpServer::new("127.0.0.1:0");
+    server.use_middleware("/files", basic_auth(BasicAuth::new(r#"Files "home""#).user("ann", "secret")));
+    server.get("/files", |req, res| res.text(format!("hi {}", req.locals.get::<String>("user").unwrap())));
+    server.get("/open", |_req, res| res.text("open"));
+    let client = TestClient::new(server);
+
+    let asked = client.get("/files").send();
+    asked.expect_status(401).expect_header("www-authenticate", r#"Basic realm="Files \"home\"", charset="UTF-8""#);
+    assert_eq!(asked.text(), r#"{"error":"unauthorized"}"#);
+    for wrong in ["Basic YW5uOndyb25n", "Bearer YW5uOnNlY3JldA==", "Basic !!!", "Basic"] {
+        client.get("/files").header("Authorization", wrong).send().expect_status(401);
+    }
+    assert_eq!(client.get("/files").header("Authorization", "Basic YW5uOnNlY3JldA==").send().text(), "hi ann");
+    assert_eq!(client.get("/open").send().text(), "open");
+}
+
+#[test]
+fn basic_auth_asks_the_app_for_users_it_does_not_list() {
+    let mut server = HttpServer::new("127.0.0.1:0");
+    let check = |user: &str, password: &str| user == "анна" && password == "пароль";
+    server.use_middleware("/", basic_auth(BasicAuth::new("Admin").user("bob", "pw").check(check)));
+    server.get("/", |req, res| res.text(req.locals.get::<String>("user").unwrap().clone()));
+    let client = TestClient::new(server);
+
+    let as_user = |header: &str| client.get("/").header("Authorization", header).send();
+    assert_eq!(as_user("Basic 0LDQvdC90LA60L/QsNGA0L7Qu9GM").text(), "анна");
+    assert_eq!(as_user("Basic Ym9iOnB3").text(), "bob");
+    as_user("Basic YW5uOnNlY3JldA==").expect_status(401);
 }

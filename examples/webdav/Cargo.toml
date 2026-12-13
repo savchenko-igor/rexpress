@@ -1,0 +1,9 @@
+[package]
+name = "webdav"
+description = "Example: a folder as a network drive over WebDAV, behind Basic authentication"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }

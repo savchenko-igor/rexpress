@@ -10,7 +10,7 @@ JSON goes through [serde](https://serde.rs).
 **Start**
 - [Highlights](#highlights) and [Features](#features): what rexpress is and does
 - [Quick start](#quick-start): a server in a few lines
-- [Examples](#examples): nine apps to run and read
+- [Examples](#examples): ten apps to run and read
 - [Dependencies](#dependencies)
 - [License](#license): MIT or Apache-2.0, at your option
 
@@ -21,7 +21,7 @@ JSON goes through [serde](https://serde.rs).
   [cookies](#cookies), [redirects](#redirects)
 - [Middleware](#middleware): code that runs before handlers, such as a login check,
   [middleware of one route](#middleware-of-one-route) and [bundled middleware](#bundled-middleware):
-  a request log, security headers, CORS and a rate limit
+  a request log, security headers, CORS, a rate limit and Basic authentication
 - [Errors](#errors): `?`, `HttpError` and `on_error`
 - [WebSocket](#websocket)
 - [JSON](#json): structs in and out through serde
@@ -75,7 +75,7 @@ JSON goes through [serde](https://serde.rs).
 | `app.set("view engine", "hbs")`, then `res.render("account", user)` | `server.set_views("views")`, then `res.render("account", &user)?`; see [Templates](#templates) |
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
 | `app.get("/admin", requireLogin, adminPage)` | `server.route("/admin").with(require_login).get(admin_page)`; see [Middleware of one route](#middleware-of-one-route) |
-| `morgan`, `helmet`, `cors` and `express-rate-limit` from npm | `logger()`, `security_headers()`, `cors(Cors::new())` and `rate_limit(100, 60)` from `rexpress::middleware`; see [Bundled middleware](#bundled-middleware) |
+| `morgan`, `helmet`, `cors`, `express-rate-limit` and `express-basic-auth` from npm | `logger()`, `security_headers()`, `cors(Cors::new())`, `rate_limit(100, 60)` and `basic_auth(BasicAuth::new("Files"))` from `rexpress::middleware`; see [Bundled middleware](#bundled-middleware) |
 | `app.use("/assets", express.static("public", { maxAge: "1d" }))` | `server.serve_static("/assets", "public").max_age(24 * 60 * 60)`; see [Static files](#static-files) |
 | `connect-history-api-fallback` for a single-page app | `server.serve_static("/", "dist").fallback("index.html")`; see [Single-page apps](#single-page-apps) |
 | `req.session` with `express-session` | `req.session()` after `server.enable_sessions(MemorySessionStore::new(), ttl_secs)` |
@@ -163,6 +163,7 @@ server runs one worker (see [Workers and shutdown](#workers-and-shutdown)). On W
 | `handler-threads` | http://127.0.0.1:7884 | A JSON API on a stand-in database that takes 5 ms a query: handlers wait for it on 128 [handler threads](#handler-threads), and `/health` answers at once |
 | `spa` | http://127.0.0.1:7885 | A single-page app: pages drawn in the browser at their own addresses, `index.html` for any of them on reload, files that the browser keeps for an hour, and a JSON API |
 | `uploads` | http://127.0.0.1:7886 | A page that uploads files, kept in memory, with a larger body limit on one route |
+| `webdav` | http://127.0.0.1:7887/webdav/ | A folder as a network drive for Finder and Linux file managers: one middleware answers every WebDAV method, after the bundled Basic authentication |
 
 ```sh
 cargo run -p basic
@@ -172,6 +173,7 @@ cargo run -p todo-api
 cargo run -p handler-threads
 cargo run -p spa
 cargo run -p uploads
+cargo run -p webdav                               # WEBDAV_ROOT, WEBDAV_USER, WEBDAV_PASSWORD
 cargo run -p http-proxy -- http://127.0.0.1:7878  # in front of basic; --verbose prints headers and bodies
 ```
 
@@ -188,6 +190,12 @@ cargo run -p react-ssr
 ```
 
 The first build of `react-ssr` downloads a prebuilt V8 library.
+
+`webdav` shares `examples/webdav/files` as user `ann` with password `secret`; it prints both at
+startup. In Finder choose Go → Connect to Server and enter `http://127.0.0.1:7887/webdav/`; on
+Linux run `gio mount dav://127.0.0.1:7887/webdav/`. A file can be up to 100 MiB, since the server
+holds a body in memory. Windows sends a Basic password only over HTTPS unless its registry says
+otherwise.
 
 ## Dependencies
 
@@ -209,11 +217,13 @@ server.post("/api/login", login);                         // a function
 server.route("/users").get(list_users).post(create_user); // several methods on one path
 server.all("/api/echo", echo);                            // any method
 server.register_handler("PROPFIND", "/dav", dav);         // a method without a shorthand
+server.route("/dav").with(auth).method("MKCOL", mkcol);   // the same on a route, after its middleware
 server.get("/users/:id", show_user);                      // a parameter: req.params["id"]
 ```
 
 - `get`, `post`, `put`, `patch`, `delete`, `head`, `options` and `all` have the names of their
-  Express counterparts. `register_handler` takes any other method.
+  Express counterparts. `register_handler` takes any other method, and `route(path).method(name,
+  handler)` adds one to a route, with the route's middleware and body limit.
 - A handler returns nothing, or `rexpress::Result` to use `?`; see [Errors](#errors).
 - A route matches the path with or without a trailing slash: `/users` and `/users/` are one
   route. The query string is not part of the path: `/users?page=2` matches `/users`, and the
@@ -642,12 +652,13 @@ server.route("/account/name").with(require_login).post(change_name);
 npm:
 
 ```rust
-use rexpress::middleware::{Cors, cors, logger, rate_limit, security_headers};
+use rexpress::middleware::{BasicAuth, Cors, basic_auth, cors, logger, rate_limit, security_headers};
 
 server.use_middleware("/", logger());
 server.use_middleware("/", security_headers());
 server.use_middleware("/api", cors(Cors::new().origin("https://app.example.com")));
 server.use_middleware("/api", rate_limit(100, 60));
+server.use_middleware("/admin", basic_auth(BasicAuth::new("Admin").user("ann", "secret")));
 ```
 
 | Express | rexpress |
@@ -660,6 +671,8 @@ server.use_middleware("/api", rate_limit(100, 60));
 | `app.use(cors({ origin: "https://app.example.com", credentials: true }))` | `server.use_middleware("/", cors(Cors::new().origin("https://app.example.com").credentials()))` |
 | `app.use(cors({ exposedHeaders: ["Location"], maxAge: 600 }))` | `server.use_middleware("/", cors(Cors::new().expose(&["Location"]).max_age(600)))` |
 | `app.use(rateLimit({ windowMs: 60_000, limit: 100 }))` | `server.use_middleware("/", rate_limit(100, 60))` |
+| `app.use(basicAuth({ users: { ann: "secret" }, challenge: true, realm: "Admin" }))` | `server.use_middleware("/", basic_auth(BasicAuth::new("Admin").user("ann", "secret")))` |
+| `app.use(basicAuth({ authorizer: (user, password) => check(user, password) }))` | `server.use_middleware("/", basic_auth(BasicAuth::new("Admin").check(check)))` |
 
 They are ordinary middleware: each goes on a path prefix with `use_middleware`, or on one route
 with `with`, and they run in the order of the calls.
@@ -780,6 +793,29 @@ server.route("/account/login").get(login_page).with(rate_limit(5, 60)).post(logi
 - The counts are kept in memory, shared by the workers, and start from zero when the server
   restarts. Several servers behind a load balancer count each for itself.
 - `rate_limit(0, 60)` and `rate_limit(100, 0)` panic at startup.
+
+#### Basic authentication
+
+`basic_auth(BasicAuth::new(realm))` lets in only the users it knows, like `express-basic-auth`:
+
+```rust
+server.use_middleware("/admin", basic_auth(BasicAuth::new("Admin").user("ann", "secret")));
+server.use_middleware("/files", basic_auth(BasicAuth::new("Files").check(|user, password| verify(user, password))));
+server.get("/admin", |req, res| res.text(format!("Hello, {}", req.locals.get::<String>("user").unwrap())));
+```
+
+- A request without the `Authorization: Basic ...` header, or with a wrong user or password,
+  gets `401` with `WWW-Authenticate: Basic realm="Admin", charset="UTF-8"` and
+  `{"error":"unauthorized"}`, and the handler does not run. A browser or Finder then asks for
+  the user and the password.
+- `.user(name, password)` adds a user; passwords are compared in constant time, so the time of an
+  answer does not tell how much of a password was right. `.check(f)` asks your code about the
+  users it does not list, for example a database with password hashes.
+- After a success the user name is in `req.locals`, `req.locals.get::<String>("user")`.
+- The password travels in every request, only encoded, so use HTTPS outside a local network.
+  Put `cors` before `basic_auth`: a browser's preflight comes without the password.
+- `BasicAuth::new("Admin")` without a user or a check panics at startup.
+- [examples/webdav](../examples/webdav/src/lib.rs) puts a shared folder behind `basic_auth`.
 
 ## Errors
 
@@ -1788,6 +1824,8 @@ The tests of the examples:
 - [examples/uploads/tests/uploads.rs](../examples/uploads/tests/uploads.rs): uploads sent with
   `.field()` and `.attach()`, the list and the downloads, and the larger limit of the upload
   route.
+- [examples/webdav/tests/webdav.rs](../examples/webdav/tests/webdav.rs): every WebDAV method on a
+  folder in the temp directory, the answers of `PROPFIND` in XML, and the locks.
 - [examples/react-ssr/tests/ssr.rs](../examples/react-ssr/tests/ssr.rs): the page that React renders
   in V8, and the visit counter. On recent Intel and AMD CPUs, V8 runs only in the thread that set
   it up and in threads started from it afterwards. The test harness starts its threads earlier,
@@ -1825,6 +1863,7 @@ examples/http-proxy/       HTTP gate in front of another server, with the HTTP c
 examples/handler-threads/  handlers that wait on a slow database, on handler threads
 examples/spa/              single-page app with routes in the browser, cached files, JSON API
 examples/uploads/          a form that uploads files, kept in memory
+examples/webdav/           a folder as a network drive over WebDAV, behind Basic authentication
 ```
 
 In each example `src/lib.rs` builds the app, `src/main.rs` starts it, and `tests/` tests it.

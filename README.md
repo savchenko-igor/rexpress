@@ -24,7 +24,7 @@ fn main() {
 middleware, sessions, templates, WebSocket, uploads, the HTTP client, testing, and a comparison
 with Express in every section.
 
-**[Examples](https://github.com/savchenko-igor/rexpress/tree/main/examples)**: nine apps to run and
+**[Examples](https://github.com/savchenko-igor/rexpress/tree/main/examples)**: ten apps to run and
 read, from a JSON API to React rendered on the server.
 
 Runs on Linux and macOS. License: MIT OR Apache-2.0, at your option.

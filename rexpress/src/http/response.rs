@@ -1,7 +1,7 @@
-use std::{borrow::Cow, fs::File, io, path::Path, time::UNIX_EPOCH};
+use std::{borrow::Cow, fs::File, io, path::Path, sync::Arc, time::UNIX_EPOCH};
 
 use super::{cookie::Cookie, date::format_http_date};
-use crate::websocket::Upgrade;
+use crate::{ViewData, ViewEngine, websocket::Upgrade};
 
 const HTML: &str = "text/html; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
@@ -21,6 +21,7 @@ pub struct Response {
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Body,
     pub(crate) upgrade: Option<Upgrade>,
+    pub(crate) views: Option<Arc<dyn ViewEngine>>,
 }
 
 pub(crate) fn header_is_safe(name: &str, value: &str) -> bool {
@@ -93,7 +94,7 @@ impl Response {
     }
 
     pub(crate) fn with_status(status: u16) -> Self {
-        Self { status, content_type: None, headers: Vec::new(), body: Body::Empty, upgrade: None }
+        Self { status, content_type: None, headers: Vec::new(), body: Body::Empty, upgrade: None, views: None }
     }
 
     pub(crate) fn with_text(status: u16, text: impl Into<String>) -> Self {
@@ -209,6 +210,15 @@ impl Response {
         self.set_body(JSON, json.into().into_bytes());
     }
 
+    pub fn render(&mut self, view: &str, data: impl ViewData) -> crate::Result {
+        let Some(views) = &self.views else {
+            return Err("res.render: the app has no views; add them with server.set_views(dir)".into());
+        };
+        let html = views.render(view, data.into_value()?)?;
+        self.html(html);
+        Ok(())
+    }
+
     pub fn redirect(&mut self, location: &str) {
         self.redirect_with(303, location);
     }
@@ -295,6 +305,11 @@ pub(crate) fn mime_type(path: &Path) -> &'static str {
 
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    push_html_escaped(&mut out, s);
+    out
+}
+
+pub(crate) fn push_html_escaped(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -305,7 +320,6 @@ pub fn html_escape(s: &str) -> String {
             c => out.push(c),
         }
     }
-    out
 }
 
 #[cfg(test)]

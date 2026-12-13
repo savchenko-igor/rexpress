@@ -29,6 +29,8 @@ JSON goes through [serde](https://serde.rs).
 - [HTTP client](#http-client): requests to other services, [its errors](#errors-of-the-client)
 - [Static files](#static-files): [several directories](#several-directories), [caching](#caching),
   [single-page apps](#single-page-apps)
+- [Templates](#templates): pages with values, `res.render("account", &user)`,
+  [your own engine](#your-own-engine) such as React rendered on the server
 - [Sessions](#sessions): [your own store](#custom-session-store), [locking](#locking)
 
 **Running it**
@@ -69,6 +71,7 @@ JSON goes through [serde](https://serde.rs).
 | `await fetch(url)` | `client::get(url).send()?`, see [HTTP client](#http-client) |
 | `await db.query(sql)` in an `async` handler | a blocking query in the handler, after `server.set_handler_threads(128)`; see [Handler threads](#handler-threads) |
 | `res.sendFile(path)` | `res.send_file(path)` |
+| `app.set("view engine", "hbs")`, then `res.render("account", user)` | `server.set_views("views")`, then `res.render("account", &user)?`; see [Templates](#templates) |
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
 | `app.get("/admin", requireLogin, adminPage)` | `server.route("/admin").with(require_login).get(admin_page)`; see [Middleware of one route](#middleware-of-one-route) |
 | `morgan`, `helmet`, `cors` and `express-rate-limit` from npm | `logger()`, `security_headers()`, `cors(Cors::new())` and `rate_limit(100, 60)` from `rexpress::middleware`; see [Bundled middleware](#bundled-middleware) |
@@ -108,6 +111,8 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
   `404`
 - JSON with structs through serde: `res.json(&todo)`, `req.json::<NewTodo>()`,
   `req.query_as::<Filter>()`
+- Templates: `res.render("account", &user)` with every value escaped, or your own engine, such
+  as React rendered in V8
 - File uploads from HTML forms with `req.multipart()`, and a body limit for the server and for
   each route
 - An HTTP client for calls to other services, with keep-alive connections, timeouts and
@@ -147,10 +152,10 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 
 | Example | Address | What it shows |
 |---|---|---|
-| `basic` | http://127.0.0.1:7878 | Pages, login and logout with a cookie for the page's JavaScript and the client's address, JSON API, NDJSON streaming, static files, sessions stored as JSON files |
-| `react-ssr` | http://127.0.0.1:7879 | React rendered in V8 inside the server, hydration in the browser, sessions in memory |
+| `basic` | http://127.0.0.1:7878 | Pages, an account page from a template, login and logout with a cookie for the page's JavaScript and the client's address, JSON API, NDJSON streaming, static files, sessions stored as JSON files |
+| `react-ssr` | http://127.0.0.1:7879 | React rendered in V8 inside the server by its own view engine, hydration in the browser, sessions in memory |
 | `websocket-chat` | http://127.0.0.1:7881 | Chat in the browser over WebSocket, broadcast to every open tab, online counter |
-| `auth-middleware` | http://127.0.0.1:7880 | Middleware on the account routes that sends visitors who are not logged in to a login form, account page, name change over a JSON API, sessions in memory, and the bundled request log, security headers and 5 login tries a minute |
+| `auth-middleware` | http://127.0.0.1:7880 | Middleware on the account routes that sends visitors who are not logged in to a login form, an account page, both from templates, name change over a JSON API, sessions in memory, and the bundled request log, security headers and 5 login tries a minute |
 | `http-proxy` | http://127.0.0.1:7882 | An HTTP gate: passes every request on to another server with the HTTP client and prints the exchange |
 | `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list: a router in its own module mounted at `/todos`, structs through serde, CORS for a frontend on another port, and tests of every status it answers |
 | `handler-threads` | http://127.0.0.1:7884 | A JSON API on a stand-in database that takes 5 ms a query: handlers wait for it on 128 [handler threads](#handler-threads), and `/health` answers at once |
@@ -1292,19 +1297,99 @@ the browser asks the server for `/notes/2`, and `.fallback("index.html")` answer
 
 The [spa](examples/spa/src/lib.rs) example is such an app: `cargo run -p spa`.
 
-A handler sends a single file with `res.send_file`. A page template is read like any file, as
-with `fs.readFileSync` in Node.js, or compiled into the binary with `include_str!`:
+A handler sends a single file with `res.send_file`. Pages with values in them are
+[templates](#templates).
+
+## Templates
+
+`res.render` sends a page made from a template and the values in it, like `res.render` in
+Express. Templates are HTML files in the folder that `server.set_views` names. It reads and
+parses them once, at startup, so a page reads no files; restart the server to see a changed
+template.
 
 ```rust
-use std::fs;
-use rexpress::html_escape;
+use serde::Serialize;
 
-server.get("/hello", |_req, res| {
-    let page = fs::read_to_string("templates/hello.html")?;
-    res.html(page.replace("{{name}}", &html_escape("world")));
-    Ok(())
+#[derive(Serialize)]
+struct Account {
+    login: String,
+    name: String,
+}
+
+server.set_views("views");
+server.get("/account", |_req, res| {
+    let account = Account { login: "alice".to_owned(), name: "Alice".to_owned() };
+    res.render("account", &account)
 });
 ```
+
+`views/account.html`:
+
+```html
+<h1>Hello, {{name}}</h1>
+<p>Your login is {{login}}.</p>
+```
+
+- `{{name}}` puts in a value, and `{{user.name}}` a value inside another one. Every value is
+  escaped, as with `html_escape`, so `<script>` in a name shows as text, and the handler needs no
+  care for it.
+- Text and numbers show as they are, `true` and `false` as words, and `null` (a `None`) as
+  nothing.
+- A value that is missing, or that is a list or an object, is an error, and so is a view that is
+  not there. The client gets `500`, and the log says which view and which value:
+  `GET /account -> 500: view "account": no value for {{nmae}}`.
+- `res.render("admin/users", &data)` takes `views/admin/users.html`.
+- The data is a reference to anything that serde turns into JSON: `&user`, a map, or `&()` for a
+  page without values. A `rexpress::json::Value` goes by value, `res.render("App", props)`, and
+  reaches the engine as it is, without a copy. Without the `serde` feature, the data is such a
+  `Value`.
+- `res.render` returns `rexpress::Result`, so a handler ends with it or puts `?` after it.
+  `res.status(401).render("login", &form)` sends the page with another status.
+- A mistake in a template, such as `{{name` without `}}`, stops the server at startup with the
+  file and the line.
+- The built-in engine has no conditions, loops or partials. For those, plug in another
+  engine.
+
+| Express | rexpress |
+|---|---|
+| `app.set("views", "./views")` and `app.set("view engine", "hbs")` | `server.set_views("views")` |
+| `res.render("account", user)` | `res.render("account", &user)?` |
+| `{{name}}` in Handlebars, escaped | `{{name}}`, escaped |
+| `{{{html}}}` in Handlebars, not escaped | none: such a template stops the server at startup |
+| `app.engine("jsx", ...)` | `server.set_view_engine(engine)`, see below |
+
+### Your own engine
+
+An engine is a type with the `ViewEngine` trait. It gets the name of the view and the data, a
+`json::Value` of its own, and returns the HTML that `res.render` sends. An app has one engine, and
+`set_view_engine` takes the place of `set_views`. This one plugs in
+[minijinja](https://docs.rs/minijinja), with its conditions and loops, after
+`minijinja = { version = "2", features = ["loader"] }` in `Cargo.toml`:
+
+```rust
+use rexpress::{HttpError, ViewEngine, json::Value};
+
+struct Jinja(minijinja::Environment<'static>);
+
+impl ViewEngine for Jinja {
+    fn render(&self, view: &str, data: Value) -> Result<String, HttpError> {
+        Ok(self.0.get_template(&format!("{view}.html"))?.render(data)?)
+    }
+}
+
+let mut env = minijinja::Environment::new();
+env.set_loader(minijinja::path_loader("views"));
+server.set_view_engine(Jinja(env));
+```
+
+An error that the engine returns goes to the client as is, such as `HttpError::not_found`. Other
+errors, through `?`, are a `500`.
+
+[examples/react-ssr](examples/react-ssr/src/lib.rs) renders React the same way. Its engine runs
+the React bundle in V8 and puts the HTML and the props into `index.html`, and the handler calls
+`res.render("App", props)`. Each worker keeps its own V8, warmed up in `on_worker_start`. The
+engine turns the props into JSON text and frees them before V8 runs, as the handler did before,
+so a page costs the same as without the engine.
 
 ## Sessions
 
@@ -1720,7 +1805,8 @@ directories, their order with routes, `max_age` and the fallback page.
 [rexpress/tests/uploads.rs](rexpress/tests/uploads.rs) tests `req.multipart()` and the body
 limits, also on a real port.
 [rexpress/tests/bundled_middleware.rs](rexpress/tests/bundled_middleware.rs) tests the
-bundled middleware.
+bundled middleware, and [rexpress/tests/templates.rs](rexpress/tests/templates.rs) tests
+`res.render` with the built-in engine and with an engine of the app's own.
 
 ## Project layout
 

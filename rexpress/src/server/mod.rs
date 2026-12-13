@@ -31,6 +31,7 @@ use crate::{
     http::{AppState, Request, Response, SameSite},
     middleware::{Middleware, MiddlewareFn, Next},
     session::{CookieUpdate, SESSION_COOKIE, SessionStore, Sessions},
+    views::{ViewEngine, Views},
     websocket::{self, Event, WebSocket},
 };
 use pool::HandlerPool;
@@ -109,6 +110,7 @@ struct Shared {
     sessions: Option<Arc<Sessions>>,
     trusted_proxies: TrustedProxies,
     state: Arc<AppState>,
+    views: Option<Arc<dyn ViewEngine>>,
     active_connections: Arc<AtomicUsize>,
     next_socket_id: AtomicU64,
     outboxes: Vec<Mutex<Vec<Outgoing>>>,
@@ -146,6 +148,7 @@ pub struct HttpServer {
     sessions: Option<Sessions>,
     trusted_proxies: TrustedProxies,
     state: AppState,
+    views: Option<Arc<dyn ViewEngine>>,
     worker_start: Option<WorkerHook>,
     on_error: Box<ErrorHandler>,
 }
@@ -168,6 +171,7 @@ impl HttpServer {
             sessions: None,
             trusted_proxies: TrustedProxies::default(),
             state: AppState::default(),
+            views: None,
             worker_start: None,
             on_error: Box::new(default_error_handler),
         }
@@ -223,6 +227,14 @@ impl HttpServer {
 
     pub fn set_state<T: Any + Send + Sync>(&mut self, value: T) {
         self.state.insert(value);
+    }
+
+    pub fn set_views(&mut self, dir: impl AsRef<Path>) {
+        self.set_view_engine(Views::load(dir.as_ref()));
+    }
+
+    pub fn set_view_engine(&mut self, engine: impl ViewEngine) {
+        self.views = Some(Arc::new(engine));
     }
 
     pub fn on_worker_start<F>(&mut self, hook: F)
@@ -290,6 +302,7 @@ impl HttpServer {
             sessions: self.sessions.map(Arc::new),
             trusted_proxies: self.trusted_proxies,
             state: Arc::new(self.state),
+            views: self.views,
             active_connections: Arc::new(AtomicUsize::new(0)),
             next_socket_id: AtomicU64::new(1),
             outboxes: wakers.iter().map(|_| Mutex::default()).collect(),
@@ -583,12 +596,14 @@ fn respond(
     middleware: &[Middleware],
     request: &mut Request,
     sessions: Option<&Arc<Sessions>>,
+    views: Option<&Arc<dyn ViewEngine>>,
     terminal: &dyn Fn(&mut Request, &mut Response),
     on_error: &ErrorHandler,
 ) -> Response {
     request.sessions = sessions.cloned();
 
     let mut response = Response::new();
+    response.views = views.cloned();
     let chain = AssertUnwindSafe(|| Next::new(middleware, terminal, on_error).run(request, &mut response));
     if panic::catch_unwind(chain).is_err() {
         eprintln!("{} {} panicked -> 500", request.method, request.path);
@@ -705,7 +720,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Log::default()));
         let store = Recorder { log: Arc::clone(&log), stored, fail_on };
         let sessions = Arc::new(Sessions { store: Box::new(store), ttl_secs: 100 });
-        let response = respond(&[], &mut request, Some(&sessions), &handler, &default_error_handler);
+        let response = respond(&[], &mut request, Some(&sessions), None, &handler, &default_error_handler);
         let log = mem::take(&mut *log.lock().unwrap());
         (response, log)
     }
@@ -828,6 +843,6 @@ mod tests {
             Ok(_) => res.text("session"),
             Err(e) => res.status(418).text(e.to_string()),
         };
-        assert_eq!(respond(&[], &mut request, None, &handler, &default_error_handler).status, 418);
+        assert_eq!(respond(&[], &mut request, None, None, &handler, &default_error_handler).status, 418);
     }
 }

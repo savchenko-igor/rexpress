@@ -8,6 +8,7 @@ pub mod middleware;
 mod server;
 pub mod session;
 pub mod testing;
+mod views;
 pub mod websocket;
 
 pub use error::{HttpError, IntoResult, Result};
@@ -15,6 +16,7 @@ pub use http::{Cookie, Multipart, Request, Response, SameSite, SendBody, Uploade
 pub use middleware::Next;
 pub use server::{HttpServer, Route, Router, StaticFiles};
 pub use session::{MemorySessionStore, Session, SessionHandle, SessionStore, SessionValues, StoreError};
+pub use views::{ViewData, ViewEngine};
 pub use websocket::WebSocket;
 
 #[cfg(test)]

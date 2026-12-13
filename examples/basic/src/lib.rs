@@ -1,13 +1,14 @@
 mod json_session_store;
 
-use std::{fs, path::PathBuf, time::SystemTime};
+use std::{path::PathBuf, time::SystemTime};
 
-use rexpress::{HttpError, HttpServer, Request, Response, SessionStore, html_escape, http::format_http_date};
+use rexpress::{HttpError, HttpServer, Request, Response, SessionStore, http::format_http_date};
 use serde::Serialize;
 
 pub use json_session_store::JsonFileSessionStore;
 
 const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
+const VIEWS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/views");
 
 const SESSION_TTL_SECS: u64 = 30 * 60;
 
@@ -33,6 +34,12 @@ struct Visits {
 }
 
 #[derive(Serialize)]
+struct Account<'a> {
+    user: &'a str,
+    visits: u64,
+}
+
+#[derive(Serialize)]
 struct LoggedIn<'a> {
     user: &'a str,
 }
@@ -49,6 +56,7 @@ pub fn app(store: impl SessionStore + 'static) -> HttpServer {
 
     server.enable_sessions(store, SESSION_TTL_SECS);
     server.set_static_directory(STATIC_DIR);
+    server.set_views(VIEWS_DIR);
 
     server.get("/", |_req, res| Ok(res.send_file(page("index.html"))?));
     server.get("/login", login_page);
@@ -115,11 +123,7 @@ fn account_page(req: &mut Request, res: &mut Response) -> rexpress::Result {
         + 1;
     session.set(("account_views", views.to_string()))?;
 
-    let html = fs::read_to_string(page("account.html"))?
-        .replace("{{visits}}", &views.to_string())
-        .replace("{{user}}", &html_escape(&user));
-    res.html(html);
-    Ok(())
+    res.render("account", &Account { user: &user, visits: views })
 }
 
 fn visits(req: &mut Request, res: &mut Response) -> rexpress::Result {

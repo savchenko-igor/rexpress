@@ -4,16 +4,13 @@ use std::{
 };
 
 use rexpress::{
-    HttpError, HttpServer, MemorySessionStore, Next, Request, Response, html_escape,
+    HttpError, HttpServer, MemorySessionStore, Next, Request, Response,
     middleware::{logger, rate_limit, security_headers},
 };
 use serde::{Deserialize, Serialize};
 
 const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
-
-const HOME_PAGE: &str = include_str!("../pages/index.html");
-const LOGIN_PAGE: &str = include_str!("../pages/login.html");
-const ACCOUNT_PAGE: &str = include_str!("../pages/account.html");
+const PAGES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pages");
 
 const LOGIN_PATH: &str = "/account/login";
 const ACCOUNT_PATH: &str = "/account/index";
@@ -28,9 +25,16 @@ struct Users {
     accounts: Mutex<HashMap<&'static str, Account>>,
 }
 
+#[derive(Serialize)]
 struct User {
     login: String,
     name: String,
+}
+
+#[derive(Serialize)]
+struct LoginForm<'a> {
+    next: &'a str,
+    error: &'a str,
 }
 
 impl Users {
@@ -71,12 +75,13 @@ pub fn app() -> HttpServer {
     let mut server = HttpServer::new("127.0.0.1:7880");
     server.enable_sessions(MemorySessionStore::new(), 30 * 60);
     server.set_static_directory(STATIC_DIR);
+    server.set_views(PAGES_DIR);
     server.set_state(Users::new());
 
     server.use_middleware("/", logger());
     server.use_middleware("/", security_headers());
 
-    server.get("/", |_req, res| res.html(HOME_PAGE));
+    server.get("/", |_req, res| res.render("index", &()));
     server.get("/account", |_req, res| res.redirect_with(301, ACCOUNT_PATH));
     server.route(LOGIN_PATH).get(login_page).with(rate_limit(5, 60)).post(login);
 
@@ -108,16 +113,17 @@ fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {
     }
 }
 
-fn login_page(req: &mut Request, res: &mut Response) {
+fn login_page(req: &mut Request, res: &mut Response) -> rexpress::Result {
     let next = safe_next(req.query_param("next").as_deref());
     let logged_in = req.existing_session().ok().flatten().is_some_and(|s| s.get("login").is_some());
     if logged_in {
-        return res.redirect(&next);
+        res.redirect(&next);
+        return Ok(());
     }
-    res.html(render_login(&next, ""));
+    login_form(res, &next, "")
 }
 
-fn login(req: &mut Request, res: &mut Response) {
+fn login(req: &mut Request, res: &mut Response) -> rexpress::Result {
     let users = req.state::<Users>();
     let form = req.form();
     let next = safe_next(form.get("next").map(String::as_str));
@@ -125,7 +131,7 @@ fn login(req: &mut Request, res: &mut Response) {
     let password = form.get("password").map(String::as_str).unwrap_or_default();
 
     if !users.check(login, password) {
-        return res.status(401).html(render_login(&next, "Wrong login or password"));
+        return login_form(res.status(401), &next, "Wrong login or password");
     }
 
     let saved = req.session().and_then(|mut session| {
@@ -133,23 +139,27 @@ fn login(req: &mut Request, res: &mut Response) {
         session.set(("login", login))
     });
     match saved {
-        Ok(()) => res.redirect(&next),
+        Ok(()) => {
+            res.redirect(&next);
+            Ok(())
+        }
         Err(e) => {
             eprintln!("session store: {e}");
-            res.status(503).html(render_login(&next, "Sessions are unavailable, try again later"));
+            login_form(res.status(503), &next, "Sessions are unavailable, try again later")
         }
     }
 }
 
-fn account_page(req: &mut Request, res: &mut Response) {
+fn login_form(res: &mut Response, next: &str, error: &str) -> rexpress::Result {
+    res.render("login", &LoginForm { next, error })
+}
+
+fn account_page(req: &mut Request, res: &mut Response) -> rexpress::Result {
     let Some(user) = req.locals.get::<User>("user") else {
-        return res.redirect(LOGIN_PATH);
+        res.redirect(LOGIN_PATH);
+        return Ok(());
     };
-    res.html(
-        ACCOUNT_PAGE
-            .replace("{{login}}", &html_escape(&user.login))
-            .replace("{{name}}", &html_escape(&user.name)),
-    );
+    res.render("account", user)
 }
 
 #[derive(Deserialize)]
@@ -190,12 +200,6 @@ fn logout(req: &mut Request, res: &mut Response) {
             res.status(503).text("Could not log out, try again later");
         }
     }
-}
-
-fn render_login(next: &str, error: &str) -> String {
-    LOGIN_PAGE
-        .replace("{{next}}", &html_escape(next))
-        .replace("{{error}}", &html_escape(error))
 }
 
 fn safe_next(next: Option<&str>) -> String {

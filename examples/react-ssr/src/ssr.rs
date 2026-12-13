@@ -3,17 +3,6 @@ use std::{cell::RefCell, sync::Once, time::Instant};
 pub struct Rendered {
     pub html: String,
     pub warmup_ms: Option<f64>,
-    pub render_ms: f64,
-}
-
-impl Rendered {
-    pub fn server_timing(&self) -> String {
-        let mut value = format!("ssr;dur={:.3}", self.render_ms);
-        if let Some(warmup) = self.warmup_ms {
-            value.push_str(&format!(", ssr-warmup;dur={warmup:.3}"));
-        }
-        value
-    }
 }
 
 pub fn init_v8() {
@@ -56,9 +45,8 @@ pub fn render(bundle: &str, props_json: &str) -> Result<Rendered, String> {
         }
         let renderer = slot.as_mut().expect("renderer is initialized above");
 
-        let started = Instant::now();
         let html = renderer.render(props_json)?;
-        Ok(Rendered { html, warmup_ms, render_ms: elapsed_ms(started) })
+        Ok(Rendered { html, warmup_ms })
     })
 }
 

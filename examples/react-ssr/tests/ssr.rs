@@ -17,7 +17,7 @@ fn the_page_is_rendered_on_the_server() {
     let res = client.get("/").send();
     res.expect_status(200).expect_header("content-type", "text/html; charset=utf-8");
     let timing = res.header("server-timing").unwrap_or_default();
-    assert!(!timing.contains("ssr-failed"), "server-timing: {timing}");
+    assert!(timing.starts_with("ssr;dur="), "server-timing: {timing}");
 
     let html = res.text();
     assert!(html.contains("<h1>React on a Rust server</h1>"), "React rendered the page in V8");

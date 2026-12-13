@@ -25,8 +25,9 @@ impl Shared {
             self.route(req, res);
             negotiate::finalize(req, res);
         };
+        let sessions = self.sessions.as_ref();
         let mut response =
-            respond(&self.middleware, &mut request, self.sessions.as_ref(), &terminal, &*self.on_error);
+            respond(&self.middleware, &mut request, sessions, self.views.as_ref(), &terminal, &*self.on_error);
         if let Some(upgrade) = response.upgrade.as_mut() {
             upgrade.keep(mem::take(&mut request.locals), request.state.take());
         }

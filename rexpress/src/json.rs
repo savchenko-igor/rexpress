@@ -90,6 +90,21 @@ impl serde::Serialize for Value {
     }
 }
 
+#[cfg(feature = "serde")]
+pub(crate) fn to_value<T: serde::Serialize + ?Sized>(value: &T) -> Result<Value, serde_json::Error> {
+    fn convert(value: serde_json::Value) -> Value {
+        match value {
+            serde_json::Value::Null => Value::Null,
+            serde_json::Value::Bool(b) => Value::Bool(b),
+            serde_json::Value::Number(n) => n.as_f64().map_or(Value::Null, Value::Number),
+            serde_json::Value::String(s) => Value::String(s),
+            serde_json::Value::Array(items) => Value::Array(items.into_iter().map(convert).collect()),
+            serde_json::Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, convert(v))).collect()),
+        }
+    }
+    serde_json::to_value(value).map(convert)
+}
+
 pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

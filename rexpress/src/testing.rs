@@ -3,12 +3,13 @@ use std::{
     collections::BTreeMap,
     fmt,
     io::{Read, Seek, SeekFrom},
+    mem,
     path::Path,
     time::SystemTime,
 };
 
 use crate::{
-    HttpServer,
+    BodyReader, HttpServer,
     http::{self, Body, Parse, RequestParser, Response},
     json,
     message::{self, method_shorthands, request_builder, response_accessors},
@@ -113,9 +114,21 @@ impl<'a> TestRequest<'a> {
         let raw = self.raw();
         let pipeline = &self.client.pipeline;
 
-        let parsed = RequestParser::default().advance_with(&raw, |request| pipeline.max_body_size(request));
+        let streams = |request: &_| pipeline.streams(request);
+        let parsed = RequestParser::default().advance_with(&raw, streams, |request| pipeline.max_body_size(request));
         let (response, head_only) = match parsed {
             Parse::Complete(request, _) => {
+                let head_only = request.method == "HEAD";
+                (pipeline.dispatch(request), head_only)
+            }
+            Parse::Head(..) => {
+                let Parse::Complete(mut request, _) =
+                    RequestParser::default().advance_with(&raw, |_| false, |_| usize::MAX)
+                else {
+                    panic!("{request_line}: the request ends early; check its Content-Length or Transfer-Encoding")
+                };
+                let body = mem::take(&mut request.body);
+                request.stream = Some(BodyReader::memory(body, pipeline.max_body_size(&request)));
                 let head_only = request.method == "HEAD";
                 (pipeline.dispatch(request), head_only)
             }

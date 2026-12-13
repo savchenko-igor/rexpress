@@ -10,7 +10,7 @@ JSON goes through [serde](https://serde.rs).
 **Start**
 - [Highlights](#highlights) and [Features](#features): what rexpress is and does
 - [Quick start](#quick-start): a server in a few lines
-- [Examples](#examples): ten apps to run and read
+- [Examples](#examples): eleven apps to run and read
 - [Dependencies](#dependencies)
 - [License](#license): MIT or Apache-2.0, at your option
 
@@ -27,6 +27,7 @@ JSON goes through [serde](https://serde.rs).
 - [JSON](#json): structs in and out through serde
 - [Uploads and the body limit](#uploads-and-the-body-limit): files from a form with
   `req.multipart()`, a larger limit for one route
+- [Streams](#streams): bodies of any size, read and sent piece by piece with `handle_requests`
 - [HTTP client](#http-client): requests to other services, [its errors](#errors-of-the-client)
 - [Static files](#static-files): [several directories](#several-directories), [caching](#caching),
   [single-page apps](#single-page-apps)
@@ -69,6 +70,7 @@ JSON goes through [serde](https://serde.rs).
 | `req.body` after `express.json()` | `let todo: NewTodo = req.json()?;`, see [JSON](#json) |
 | `express.json({ limit: "10mb" })` | `server.set_max_body_size(10 * 1024 * 1024)` |
 | `upload.single("photo")` with multer, then `req.file` | `let form = req.multipart()?;`, then `form.file("photo")` |
+| `req.pipe(fs.createWriteStream(path))`, `res.write(chunk)` | `io::copy(&mut req.body_reader(), &mut file)?`, `res.body_writer()` under `server.handle_requests("/files", ...)`; see [Streams](#streams) |
 | `await fetch(url)` | `client::get(url).send()?`, see [HTTP client](#http-client) |
 | `await db.query(sql)` in an `async` handler | a blocking query in the handler, after `server.set_handler_threads(128)`; see [Handler threads](#handler-threads) |
 | `res.sendFile(path)` | `res.send_file(path)` |
@@ -106,7 +108,8 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
   and `server.mount` puts under a prefix
 - Express-style middleware by path prefix or on one route, which passes values of any type to
   the handler in `req.locals`
-- Bundled middleware: a request log, security headers, CORS and a rate limit
+- Bundled middleware: a request log, security headers, CORS, a rate limit and Basic
+  authentication
 - App-wide state, such as a database pool, that every handler reads with `req.state::<T>()`
 - Handlers and middleware that return `rexpress::Result`, and `HttpError` for answers such as
   `404`
@@ -116,6 +119,8 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
   as React rendered in V8
 - File uploads from HTML forms with `req.multipart()`, and a body limit for the server and for
   each route
+- Bodies of any size in both directions: under `handle_requests` a handler gets the request
+  right after its head, reads the body as it arrives and sends its answer as it writes it
 - An HTTP client for calls to other services, with keep-alive connections, timeouts and
   redirects
 - WebSocket on the same port, with broadcast to every connected client across all workers
@@ -164,6 +169,7 @@ server runs one worker (see [Workers and shutdown](#workers-and-shutdown)). On W
 | `spa` | http://127.0.0.1:7885 | A single-page app: pages drawn in the browser at their own addresses, `index.html` for any of them on reload, files that the browser keeps for an hour, and a JSON API |
 | `uploads` | http://127.0.0.1:7886 | A page that uploads files, kept in memory, with a larger body limit on one route |
 | `webdav` | http://127.0.0.1:7887/webdav/ | A folder as a network drive for Finder and Linux file managers: one middleware answers every WebDAV method, after the bundled Basic authentication |
+| `stream-relay` | http://127.0.0.1:7888 | An endpoint that passes a body of any size on to a TCP service and streams the service's answer back, both at once, with a built-in service that counts the bytes |
 
 ```sh
 cargo run -p basic
@@ -174,6 +180,7 @@ cargo run -p handler-threads
 cargo run -p spa
 cargo run -p uploads
 cargo run -p webdav                               # WEBDAV_ROOT, WEBDAV_USER, WEBDAV_PASSWORD
+cargo run --release -p stream-relay               # RELAY_TO=host:port sends to another TCP service
 cargo run -p http-proxy -- http://127.0.0.1:7878  # in front of basic; --verbose prints headers and bodies
 ```
 
@@ -196,6 +203,19 @@ startup. In Finder choose Go → Connect to Server and enter `http://127.0.0.1:7
 Linux run `gio mount dav://127.0.0.1:7887/webdav/`. A file can be up to 100 MiB, since the server
 holds a body in memory. Windows sends a Basic password only over HTTPS unless its registry says
 otherwise.
+
+`stream-relay` passes a body sent to `/relay` on to a TCP service as it arrives, and streams back
+what the service answers. Without `RELAY_TO` it starts its own service on port 7889, which counts
+the bytes and sends back a line with the count and the speed every second:
+
+```sh
+curl -T big.iso http://127.0.0.1:7888/relay
+curl -T - http://127.0.0.1:7888/relay < /dev/zero   # an endless body, until Ctrl+C
+```
+
+In a release build 5 GiB from `/dev/zero` passed through at 1.9 GB/s and a 4 GiB file at
+3.9 GB/s, while the server took 4 MB of memory. 30 seconds without data from either side close the
+connection.
 
 ## Dependencies
 
@@ -1096,7 +1116,8 @@ server.route("/photos").max_body_size(20 * 1024 * 1024).post(|req, res| {
   it is mounted. The limit is for the whole body, not for each file as multer's `fileSize` is.
   Express's `"20mb"` is `20 * 1024 * 1024` bytes here.
 - The whole body is read into memory before middleware run, so a login check in a middleware does
-  not keep a large upload from being read. Give a large limit only to the routes that need it.
+  not keep a large upload from being read. Give a large limit only to the routes that need it, or
+  read a large body piece by piece under [`handle_requests`](#streams), after the login check.
   `req.multipart()` copies the files out of `req.body`, so an upload takes about twice its size in
   memory until the handler returns.
 - `req.multipart()` returns `Result<Multipart, HttpError>`, as [`req.json()`](#json) does: a body
@@ -1131,6 +1152,65 @@ let res = client
     .send();
 res.expect_status(200);
 ```
+
+## Streams
+
+rexpress reads the whole body of a request into `req.body` before any middleware runs, up to the
+body limit. `server.handle_requests(prefix, handler)` changes that for the paths under `prefix`:
+the handler gets the request as soon as its head has arrived, reads the body piece by piece as it
+comes, and sends its answer as it writes it. Neither has a size limit, and the memory stays at a
+few pieces however large the body is.
+
+```rust
+server.use_middleware("/upload", basic_auth(BasicAuth::new("Uploads").user("ann", "secret")));
+server.handle_requests("/upload", |req, res, next| {
+    if req.method != "PUT" {
+        next.run(req, res);
+        return Ok(());
+    }
+    let mut body = req.body_reader();
+    body.set_idle_timeout(Duration::from_secs(30));
+    let written = io::copy(&mut body, &mut File::create("upload.bin")?)?;
+    res.status(201).text(format!("{written} bytes"));
+    Ok(())
+});
+server.get("/upload", |_req, res| res.text("PUT a file here"));
+```
+
+| Express | rexpress |
+|---|---|
+| `req.pipe(fs.createWriteStream(path))` | `io::copy(&mut req.body_reader(), &mut File::create(path)?)?` |
+| `res.write(chunk)`, then `res.end()` | `res.body_writer().write_all(chunk)?`; the answer ends when the handler returns |
+| `next()`, and later `express.json()` reads the body | `next.run(req, res)` reads the body into `req.body`, then the middleware and routes after the handler run |
+| `req.setTimeout(30000)` | `body.set_idle_timeout(Duration::from_secs(30))` |
+
+- The handler is a middleware with access to the body that is not read yet. Middleware added
+  before it run at the head too, with `req.body` still empty, so `basic_auth` answers `401`
+  before a byte of the body is read.
+  Middleware and routes added after it get the request from `next.run(req, res)`, with the body
+  in `req.body` and the body limit as usual.
+- `req.body_reader()` is a `Read`. A client that sent `Expect: 100-continue`, as curl does with a
+  large file, gets `100 Continue` when the handler starts to read. A pause longer than
+  `set_idle_timeout`, or than `set_request_timeout` if the handler set none, fails the read with
+  `io::ErrorKind::TimedOut`.
+- `res.body_writer()` is a `Write`. The first write sends the status and the headers that `res`
+  has at that moment, and then each write goes out at once, as a chunk. With a `Content-Length`
+  header the body goes out as it is and must have that length. A `HEAD` request gets the head
+  only.
+- The handler runs on a thread of its own, so it can wait for a file, another server or a slow
+  client without holding up other connections. The reader and the writer can go to other
+  threads, for example to read and write at once with `thread::scope`, but the answer ends when
+  the handler returns.
+- An error after the first write cuts the answer off: the last chunk is not sent and the
+  connection closes, so the client sees that the answer is broken. A handler that answers before
+  it has read the whole body gets its connection closed after the answer.
+- Outside `handle_requests`, `req.body_reader()` reads `req.body`, and `res.body_writer()`
+  collects the body in memory and sends it when the handler returns. The test client runs a
+  `handle_requests` handler the same way, so its tests need no port.
+- `req.json()` and `req.multipart()` under `handle_requests` are an error until `next.run` has
+  read the body.
+- [examples/stream-relay](../examples/stream-relay/src/lib.rs) passes a body of any size on to a
+  TCP service and streams the service's answer back while the body is still coming.
 
 ## HTTP client
 
@@ -1662,10 +1742,10 @@ With handler threads:
 |---|---|---|
 | `set_keep_alive_timeout(secs)` | 5 | Time to wait for the first byte of a request after a connection is accepted or a response is sent; then the connection is closed |
 | `set_header_timeout(secs)` | 10 | Time to receive the request line and headers, counted from the first byte; then `408` |
-| `set_request_timeout(secs)` | 30 | Time to receive the whole request including the body, counted from the first byte; then `408` |
+| `set_request_timeout(secs)` | 30 | Time to receive the whole request including the body, counted from the first byte; then `408`. Under [`handle_requests`](#streams), the longest pause in a body that the handler reads |
 | `set_write_timeout(secs)` | 30 | Time the client may stall while reading a response; then the connection is closed |
 | `set_max_connections(n)` | 1000 | Connections above the limit, counted over all workers, get `503` at once |
-| `set_max_body_size(bytes)` | 1 MiB | The largest request body; a larger one gets `413` |
+| `set_max_body_size(bytes)` | 1 MiB | The largest request body; a larger one gets `413`. A body read with `req.body_reader()` under [`handle_requests`](#streams) has no limit |
 | `set_shutdown_timeout(secs)` | 10 | How long a graceful shutdown waits for responses in progress, handlers on handler threads included |
 
 The request line and headers are limited to 8 KiB (`431`), and the body to `set_max_body_size`,
@@ -1864,6 +1944,7 @@ examples/handler-threads/  handlers that wait on a slow database, on handler thr
 examples/spa/              single-page app with routes in the browser, cached files, JSON API
 examples/uploads/          a form that uploads files, kept in memory
 examples/webdav/           a folder as a network drive over WebDAV, behind Basic authentication
+examples/stream-relay/     a body of any size passed on to a TCP service and back, as streams
 ```
 
 In each example `src/lib.rs` builds the app, `src/main.rs` starts it, and `tests/` tests it.

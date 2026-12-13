@@ -6,6 +6,7 @@ use std::{
     mem,
     panic::{self, AssertUnwindSafe},
     sync::{Arc, PoisonError, atomic::Ordering},
+    thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,9 +19,10 @@ use super::{
     max_read_buffer,
     pool::{Done, HandlerPool, Job},
     signal,
+    stream::{self, Lent, Outcome, Returned},
 };
 use crate::{
-    http::{self, Body, Parse, Response, Version},
+    http::{self, Body, Head, Parse, Response, Version},
     session,
     websocket::{Socket, Upgrade},
 };
@@ -114,6 +116,7 @@ impl Worker {
             }
 
             self.deliver_answers();
+            self.take_back();
             self.deliver_broadcasts();
             self.run_timers();
 
@@ -247,6 +250,80 @@ impl Worker {
         }
     }
 
+    fn take_back(&mut self) {
+        let Some(returns) = self.shared.returns.get(self.id) else {
+            return;
+        };
+        let returned = mem::take(&mut *returns.lock().unwrap_or_else(PoisonError::into_inner));
+        for Returned { token, outcome } in returned {
+            let Some(mut conn) = self.connections.remove(&token) else {
+                continue;
+            };
+            conn.lent = false;
+            let interest = Interest::READABLE | Interest::WRITABLE;
+            let registered = self.poll.registry().register(&mut conn.stream, token, interest);
+            if matches!(outcome, Outcome::Drop) || registered.is_err() {
+                self.finish(conn);
+                continue;
+            }
+            let flow = match outcome {
+                Outcome::Respond { response, reply_to, leftover, read_all } => {
+                    conn.read_buf = leftover;
+                    if !read_all {
+                        conn.close_after_write = true;
+                    }
+                    match self.answer(&mut conn, response, reply_to) {
+                        Some(flow) => flow,
+                        None => self.drive(&mut conn),
+                    }
+                }
+                Outcome::Keep { leftover } if self.shutdown_deadline.is_none() => {
+                    conn.read_buf = leftover;
+                    conn.idle_since = Instant::now();
+                    self.drive(&mut conn)
+                }
+                Outcome::Keep { .. } | Outcome::Linger | Outcome::Drop => {
+                    conn.start_linger(self.shared.config.linger_timeout)
+                }
+            };
+            self.settle(conn, flow);
+        }
+    }
+
+    fn lend(&mut self, conn: &mut Connection, mut head: Head) -> Flow {
+        let keep_alive = head.request.keep_alive() && !conn.close_after_write && self.shutdown_deadline.is_none();
+        if !keep_alive {
+            conn.close_after_write = true;
+        }
+        head.request.ip = conn.peer;
+        let reply_to = ReplyTo { keep_alive, head_only: head.request.method == "HEAD", version: head.request.version };
+        let limit = self.shared.body_limit(&head.request);
+        let socket = match stream::borrow(&conn.stream) {
+            Ok(socket) => socket,
+            Err(e) => {
+                self.log(&format!("cannot hand a connection to a stream handler: {e}"));
+                return Flow::Close;
+            }
+        };
+        let _ = self.poll.registry().deregister(&mut conn.stream);
+        let leftover = mem::take(&mut conn.read_buf);
+        let lent = Lent { token: conn.token, worker: self.id, socket, head, leftover, reply_to, limit };
+        let shared = Arc::clone(&self.shared);
+        let spawned = thread::Builder::new()
+            .name(format!("stream-w{}", self.id))
+            .spawn(move || stream::serve(shared, lent));
+        match spawned {
+            Ok(_) => {
+                conn.lent = true;
+                Flow::Keep
+            }
+            Err(e) => {
+                self.log(&format!("cannot start a thread for a stream handler: {e}"));
+                Flow::Close
+            }
+        }
+    }
+
     fn close(&mut self, token: Token) {
         if let Some(conn) = self.connections.remove(&token) {
             self.finish(conn);
@@ -330,6 +407,9 @@ impl Worker {
     }
 
     fn drive(&mut self, conn: &mut Connection) -> Flow {
+        if conn.lent {
+            return Flow::Keep;
+        }
         if conn.lingering.is_some() {
             return conn.drain_linger();
         }
@@ -362,7 +442,9 @@ impl Worker {
                 return Flow::Keep;
             }
 
-            let parsed = conn.parser.advance_with(&conn.read_buf, |request| self.shared.body_limit(request));
+            let shared = &self.shared;
+            let parsed =
+                conn.parser.advance_with(&conn.read_buf, |req| shared.streams(req), |req| shared.body_limit(req));
             match parsed {
                 Parse::Incomplete if full => {
                     if conn.read_buf.len() >= self.read_limit(conn) {
@@ -395,6 +477,11 @@ impl Worker {
                     conn.close_after_write = true;
                     let response = Response::with_text(status, http::reason_phrase(status));
                     self.queue_response(conn, response, false, false, Version::Http11, false);
+                }
+                Parse::Head(head, consumed) => {
+                    conn.read_buf.drain(..consumed);
+                    conn.request_started = None;
+                    return self.lend(conn, head);
                 }
                 Parse::Complete(mut request, consumed) => {
                     conn.read_buf.drain(..consumed);
@@ -541,10 +628,7 @@ impl Worker {
         upgrading: bool,
     ) {
         let Response { status, content_type, headers, body, .. } = response;
-        let app_header = |name: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v);
-
-        let close = |value: &String| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close"));
-        if app_header("connection").is_some_and(close) {
+        if closes(&headers) {
             keep_alive = false;
             conn.close_after_write = true;
         }
@@ -555,7 +639,8 @@ impl Worker {
         } else {
             match &body {
                 Body::Empty if head_only => {
-                    Framing::Length(app_header("content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+                    let length = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+                    Framing::Length(length.and_then(|(_, v)| v.trim().parse().ok()).unwrap_or(0))
                 }
                 Body::Empty => Framing::Length(0),
                 Body::Bytes(bytes) => Framing::Length(bytes.len() as u64),
@@ -569,47 +654,16 @@ impl Worker {
             conn.close_after_write = true;
         }
 
-        let mut head = Vec::with_capacity(256);
-        let _ = write!(head, "HTTP/1.1 {status} {}\r\n", http::reason_phrase(status));
-        if app_header("date").is_none() {
-            let _ = write!(head, "Date: {}\r\n", self.http_date());
-        }
-        if app_header("server").is_none() {
-            let _ = write!(head, "Server: {SERVER_NAME}\r\n");
-        }
-        if let (Some(content_type), false) = (content_type, bodyless) {
-            let _ = write!(head, "Content-Type: {content_type}\r\n");
-        }
-        match framing {
-            Framing::Length(len) => {
-                let _ = write!(head, "Content-Length: {len}\r\n");
-            }
-            Framing::Chunked => head.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
-            Framing::None | Framing::UntilClose => {}
-        }
-        if upgrading {
-            head.extend_from_slice(b"Connection: Upgrade\r\n");
+        let connection = if upgrading {
+            ConnectionHeader::Upgrade
         } else if keep_alive {
-            let _ = write!(
-                head,
-                "Connection: keep-alive\r\nKeep-Alive: timeout={}\r\n",
-                self.shared.config.keep_alive_timeout.as_secs()
-            );
+            ConnectionHeader::KeepAlive(self.shared.config.keep_alive_timeout.as_secs())
         } else {
-            head.extend_from_slice(b"Connection: close\r\n");
-        }
-        for (name, value) in &headers {
-            if http::is_managed_header(name) {
-                continue;
-            }
-            if !http::header_is_safe(name, value) {
-                self.log(&format!("dropping header {name:?} with CR/LF"));
-                continue;
-            }
-            let _ = write!(head, "{name}: {value}\r\n");
-        }
-        head.extend_from_slice(b"\r\n");
-        conn.out.push(head);
+            ConnectionHeader::Close
+        };
+        let content_type = content_type.filter(|_| !bodyless);
+        let date = self.http_date();
+        conn.out.push(head(status, content_type.as_deref(), &headers, &framing, connection, &date, self.id));
 
         if !head_only && !bodyless {
             match body {
@@ -638,9 +692,70 @@ impl Worker {
     }
 }
 
-enum Framing {
+#[derive(Clone, Copy)]
+pub(super) enum Framing {
     None,
     Length(u64),
     Chunked,
     UntilClose,
+}
+
+pub(super) enum ConnectionHeader {
+    Upgrade,
+    KeepAlive(u64),
+    Close,
+}
+
+pub(super) fn closes(headers: &[(String, String)]) -> bool {
+    let close = |value: &str| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close"));
+    headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("connection") && close(value))
+}
+
+pub(super) fn head(
+    status: u16,
+    content_type: Option<&str>,
+    headers: &[(String, String)],
+    framing: &Framing,
+    connection: ConnectionHeader,
+    date: &str,
+    worker: usize,
+) -> Vec<u8> {
+    let has = |name: &str| headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+    let mut head = Vec::with_capacity(256);
+    let _ = write!(head, "HTTP/1.1 {status} {}\r\n", http::reason_phrase(status));
+    if !has("date") {
+        let _ = write!(head, "Date: {date}\r\n");
+    }
+    if !has("server") {
+        let _ = write!(head, "Server: {SERVER_NAME}\r\n");
+    }
+    if let Some(content_type) = content_type {
+        let _ = write!(head, "Content-Type: {content_type}\r\n");
+    }
+    match framing {
+        Framing::Length(len) => {
+            let _ = write!(head, "Content-Length: {len}\r\n");
+        }
+        Framing::Chunked => head.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
+        Framing::None | Framing::UntilClose => {}
+    }
+    match connection {
+        ConnectionHeader::Upgrade => head.extend_from_slice(b"Connection: Upgrade\r\n"),
+        ConnectionHeader::KeepAlive(secs) => {
+            let _ = write!(head, "Connection: keep-alive\r\nKeep-Alive: timeout={secs}\r\n");
+        }
+        ConnectionHeader::Close => head.extend_from_slice(b"Connection: close\r\n"),
+    }
+    for (name, value) in headers {
+        if http::is_managed_header(name) {
+            continue;
+        }
+        if !http::header_is_safe(name, value) {
+            eprintln!("[w{worker}] dropping header {name:?} with CR/LF");
+            continue;
+        }
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    head
 }

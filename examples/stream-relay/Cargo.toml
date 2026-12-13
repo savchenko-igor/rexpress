@@ -1,0 +1,9 @@
+[package]
+name = "stream-relay"
+description = "Example: an HTTP endpoint that passes a body of any size to a TCP service and streams its answer back"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }

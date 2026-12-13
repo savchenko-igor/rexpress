@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::{
     error::{ErrorHandler, Result, run_guarded},
-    http::{Request, Response},
+    http::{self, Request, Response},
 };
 
 pub use basic_auth::{BasicAuth, basic_auth};
@@ -23,15 +23,24 @@ pub(crate) type MiddlewareFn = Arc<dyn for<'a> Fn(&mut Request, &mut Response, N
 pub(crate) struct Middleware {
     prefix: String,
     run: MiddlewareFn,
+    streams: bool,
 }
 
 impl Middleware {
     pub(crate) fn new(prefix: &str, run: MiddlewareFn) -> Self {
-        Self { prefix: prefix.trim_end_matches('/').to_owned(), run }
+        Self { prefix: prefix.trim_end_matches('/').to_owned(), run, streams: false }
+    }
+
+    pub(crate) fn streaming(prefix: &str, run: MiddlewareFn) -> Self {
+        Self { streams: true, ..Self::new(prefix, run) }
     }
 
     pub(crate) fn under(self, prefix: &str) -> Self {
-        Self::new(&crate::server::join(prefix, &self.prefix), self.run)
+        Self { streams: self.streams, ..Self::new(&crate::server::join(prefix, &self.prefix), self.run) }
+    }
+
+    pub(crate) fn streams_for(&self, path: &str) -> bool {
+        self.streams && self.matches(path)
     }
 
     fn matches(&self, path: &str) -> bool {
@@ -46,6 +55,7 @@ pub struct Next<'a> {
     chain: &'a [Middleware],
     terminal: &'a dyn Fn(&mut Request, &mut Response),
     on_error: &'a ErrorHandler,
+    collect: bool,
 }
 
 impl<'a> Next<'a> {
@@ -54,14 +64,21 @@ impl<'a> Next<'a> {
         terminal: &'a dyn Fn(&mut Request, &mut Response),
         on_error: &'a ErrorHandler,
     ) -> Self {
-        Self { chain, terminal, on_error }
+        Self { chain, terminal, on_error, collect: false }
     }
 
     pub fn run(self, req: &mut Request, res: &mut Response) {
-        match self.chain.iter().position(|m| m.matches(&req.path)) {
+        let found = self.chain.iter().position(|m| m.matches(&req.path));
+        if (self.collect || found.is_none())
+            && let Err(status) = req.collect_body()
+        {
+            return res.adopt(Response::with_text(status, http::reason_phrase(status)));
+        }
+        match found {
             Some(i) => {
-                let rest = Next { chain: &self.chain[i + 1..], ..self };
-                run_guarded(self.on_error, req, res, |req, res| (self.chain[i].run)(req, res, rest));
+                let middleware = &self.chain[i];
+                let rest = Next { chain: &self.chain[i + 1..], collect: middleware.streams, ..self };
+                run_guarded(self.on_error, req, res, |req, res| (middleware.run)(req, res, rest));
             }
             None => (self.terminal)(req, res),
         }

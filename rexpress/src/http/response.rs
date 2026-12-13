@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fs::File, io, path::Path, sync::Arc, time::UNIX_EPOCH};
 
 use super::{cookie::Cookie, date::format_http_date};
-use crate::{ViewData, ViewEngine, websocket::Upgrade};
+use crate::{BodyWriter, ViewData, ViewEngine, server::Link, websocket::Upgrade};
 
 const HTML: &str = "text/html; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
@@ -22,6 +22,7 @@ pub struct Response {
     pub(crate) body: Body,
     pub(crate) upgrade: Option<Upgrade>,
     pub(crate) views: Option<Arc<dyn ViewEngine>>,
+    pub(crate) link: Option<Arc<Link>>,
 }
 
 pub(crate) fn header_is_safe(name: &str, value: &str) -> bool {
@@ -94,7 +95,15 @@ impl Response {
     }
 
     pub(crate) fn with_status(status: u16) -> Self {
-        Self { status, content_type: None, headers: Vec::new(), body: Body::Empty, upgrade: None, views: None }
+        Self {
+            status,
+            content_type: None,
+            headers: Vec::new(),
+            body: Body::Empty,
+            upgrade: None,
+            views: None,
+            link: None,
+        }
     }
 
     pub(crate) fn with_text(status: u16, text: impl Into<String>) -> Self {
@@ -242,6 +251,22 @@ impl Response {
     {
         self.content_type.get_or_insert_with(|| BINARY.to_owned());
         self.body = Body::Stream(Box::new(chunks.into_iter().map(Into::into)));
+    }
+
+    pub fn body_writer(&mut self) -> BodyWriter {
+        self.content_type.get_or_insert_with(|| BINARY.to_owned());
+        if let Some(link) = &self.link {
+            return link.writer(self);
+        }
+        let (writer, chunks) = BodyWriter::memory();
+        self.body = Body::Stream(Box::new(chunks));
+        writer
+    }
+
+    pub(crate) fn break_stream(&self) {
+        if let Some(link) = &self.link {
+            link.break_off();
+        }
     }
 
     pub fn send_file(&mut self, path: impl AsRef<Path>) -> io::Result<()> {

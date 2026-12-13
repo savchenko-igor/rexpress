@@ -20,6 +20,7 @@ pub enum Parse {
     Incomplete,
     ExpectContinue,
     Complete(Request, usize),
+    Head(Head, usize),
     Error(u16),
 }
 
@@ -68,10 +69,15 @@ impl RequestParser {
 
     #[cfg(test)]
     pub fn advance(&mut self, buf: &[u8], max_body: usize) -> Parse {
-        self.advance_with(buf, |_| max_body)
+        self.advance_with(buf, |_| false, |_| max_body)
     }
 
-    pub fn advance_with(&mut self, buf: &[u8], limit_for: impl Fn(&Request) -> usize) -> Parse {
+    pub fn advance_with(
+        &mut self,
+        buf: &[u8],
+        streams: impl Fn(&Request) -> bool,
+        limit_for: impl Fn(&Request) -> usize,
+    ) -> Parse {
         loop {
             match &mut self.state {
                 State::Head { scanned } => {
@@ -95,13 +101,17 @@ impl RequestParser {
                         Err(status) => return Parse::Error(status),
                     };
                     let start = head_end + 4;
+                    if streams(&head.request) {
+                        *self = Self::default();
+                        return Parse::Head(head, start);
+                    }
 
                     match head.framing {
-                        Framing::None => {
+                        BodyFraming::None => {
                             *self = Self::default();
                             return Parse::Complete(head.request, start);
                         }
-                        Framing::Length(len) => {
+                        BodyFraming::Length(len) => {
                             let max_body = limit_for(&head.request);
                             if len > max_body {
                                 return Parse::Error(413);
@@ -114,7 +124,7 @@ impl RequestParser {
                                 max_body,
                             };
                         }
-                        Framing::Chunked => {
+                        BodyFraming::Chunked => {
                             let max_body = limit_for(&head.request);
                             self.state = State::Chunked {
                                 request: head.request,
@@ -172,16 +182,16 @@ impl RequestParser {
     }
 }
 
-enum Framing {
+pub enum BodyFraming {
     None,
     Length(usize),
     Chunked,
 }
 
-struct Head {
-    request: Request,
-    framing: Framing,
-    expect_continue: bool,
+pub struct Head {
+    pub request: Request,
+    pub framing: BodyFraming,
+    pub expect_continue: bool,
 }
 
 fn parse_head(head: &[u8]) -> Result<Head, u16> {
@@ -261,16 +271,16 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
             if codings.len() > 1 {
                 return Err(501);
             }
-            Framing::Chunked
+            BodyFraming::Chunked
         }
-        (None, Some(0) | None) => Framing::None,
-        (None, Some(len)) => Framing::Length(len),
+        (None, Some(0) | None) => BodyFraming::None,
+        (None, Some(len)) => BodyFraming::Length(len),
     };
 
     let expect_continue = match get("expect") {
         None => false,
         Some(value) if value.eq_ignore_ascii_case("100-continue") => {
-            version == Version::Http11 && !matches!(framing, Framing::None)
+            version == Version::Http11 && !matches!(framing, BodyFraming::None)
         }
         Some(_) => return Err(417),
     };
@@ -283,6 +293,7 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
         version,
         headers,
         body: Vec::new(),
+        stream: None,
         params: Params::default(),
         locals: Locals::default(),
         state: None,
@@ -469,6 +480,7 @@ mod tests {
             Parse::Complete(req, used) => (req, used),
             Parse::Incomplete => panic!("incomplete"),
             Parse::ExpectContinue => panic!("expect continue"),
+            Parse::Head(..) => panic!("a streamed head"),
             Parse::Error(code) => panic!("error {code}"),
         }
     }
@@ -486,6 +498,7 @@ mod tests {
             match parser.advance(&raw[..cut], MAX) {
                 Parse::Complete(req, used) => return (req, used),
                 Parse::Incomplete | Parse::ExpectContinue => {}
+                Parse::Head(..) => panic!("a streamed head at {cut}"),
                 Parse::Error(code) => panic!("error {code} at {cut}"),
             }
         }
@@ -602,17 +615,17 @@ mod tests {
         let raw = b"POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabcdef";
         let mut parser = RequestParser::default();
         assert_eq!(parser.body_limit(), None);
-        assert!(matches!(parser.advance_with(&raw[..raw.len() - 1], limit), Parse::Incomplete));
+        assert!(matches!(parser.advance_with(&raw[..raw.len() - 1], |_| false, limit), Parse::Incomplete));
         assert_eq!(parser.body_limit(), Some(8));
-        let Parse::Complete(req, _) = parser.advance_with(raw, limit) else { panic!("not complete") };
+        let Parse::Complete(req, _) = parser.advance_with(raw, |_| false, limit) else { panic!("not complete") };
         assert_eq!((req.body.as_slice(), parser.body_limit()), (&b"abcdef"[..], None));
 
         let other = b"POST /other HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\nabcdef";
-        assert!(matches!(RequestParser::default().advance_with(other, limit), Parse::Error(413)));
+        assert!(matches!(RequestParser::default().advance_with(other, |_| false, limit), Parse::Error(413)));
 
         let chunked = |path: &str, chunks: &str| {
             let raw = format!("POST {path} HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}0\r\n\r\n");
-            match RequestParser::default().advance_with(raw.as_bytes(), limit) {
+            match RequestParser::default().advance_with(raw.as_bytes(), |_| false, limit) {
                 Parse::Complete(req, _) => Ok(req.body.len()),
                 Parse::Error(status) => Err(status),
                 _ => panic!("incomplete"),
@@ -626,8 +639,24 @@ mod tests {
     #[test]
     fn a_request_without_a_body_needs_no_limit() {
         let mut parser = RequestParser::default();
-        let parsed = parser.advance_with(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", |_| unreachable!());
+        let parsed = parser.advance_with(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", |_| false, |_| unreachable!());
         assert!(matches!(parsed, Parse::Complete(..)));
+    }
+
+    #[test]
+    fn a_streamed_request_stops_after_its_head() {
+        let streams = |req: &Request| req.path.starts_with("/files");
+        let raw = b"PUT /files/a HTTP/1.1\r\nHost: h\r\nContent-Length: 9999\r\nExpect: 100-continue\r\n\r\nabc";
+        let mut parser = RequestParser::default();
+        let Parse::Head(head, used) = parser.advance_with(raw, streams, |_| unreachable!()) else { panic!("no head") };
+        assert_eq!((head.request.path.as_str(), used, &raw[used..]), ("/files/a", raw.len() - 3, &b"abc"[..]));
+        assert!(matches!(head.framing, BodyFraming::Length(9999)) && head.expect_continue);
+        assert!(parser.in_head() && parser.body_limit().is_none());
+
+        let raw = b"GET /files HTTP/1.1\r\nHost: h\r\n\r\nGET /other HTTP/1.1\r\nHost: h\r\n\r\n";
+        let Parse::Head(head, used) = parser.advance_with(raw, streams, |_| 0) else { panic!("no head") };
+        assert!(matches!(head.framing, BodyFraming::None));
+        assert!(matches!(parser.advance_with(&raw[used..], streams, |_| 0), Parse::Complete(..)));
     }
 
     #[test]

@@ -2,13 +2,14 @@ use std::{
     any::Any,
     borrow::Cow,
     collections::HashMap,
+    mem,
     net::IpAddr,
     ops::Index,
     sync::{Arc, OnceLock},
 };
 
 use super::{AppState, Locals, Multipart, cookie, form, multipart};
-use crate::HttpError;
+use crate::{BodyReader, HttpError};
 use crate::session::{self, CookieUpdate, SESSION_COOKIE, Session, SessionHandle, Sessions, StoreError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub struct Request {
     pub version: Version,
     pub(crate) headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub(crate) stream: Option<BodyReader>,
     pub params: Params,
     pub locals: Locals,
     pub(crate) state: Option<Arc<AppState>>,
@@ -101,8 +103,29 @@ impl Request {
         String::from_utf8_lossy(&self.body)
     }
 
+    pub fn body_reader(&mut self) -> BodyReader {
+        self.stream.take().unwrap_or_else(|| BodyReader::memory(mem::take(&mut self.body), usize::MAX))
+    }
+
+    pub(crate) fn collect_body(&mut self) -> Result<(), u16> {
+        match self.stream.take() {
+            Some(reader) => reader.collect(&mut self.body),
+            None => Ok(()),
+        }
+    }
+
+    fn unread(&self) -> Result<(), HttpError> {
+        if self.stream.is_some() {
+            return Err(HttpError::from(
+                "the body is not read yet: take it with req.body_reader(), or pass the request on with next.run",
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "serde")]
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, HttpError> {
+        self.unread()?;
         if !self.header("content-type").is_some_and(is_json_type) {
             return Err(HttpError::new(415, "expected a JSON body with Content-Type: application/json"));
         }
@@ -110,6 +133,7 @@ impl Request {
     }
 
     pub fn multipart(&self) -> Result<Multipart, HttpError> {
+        self.unread()?;
         multipart::parse(self.header("content-type"), &self.body)
     }
 

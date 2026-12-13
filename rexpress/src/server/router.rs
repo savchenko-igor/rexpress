@@ -82,6 +82,10 @@ impl Shared {
         Next::new(&endpoint.middleware, &handler, on_error).run(request, res);
     }
 
+    pub(super) fn streams(&self, request: &Request) -> bool {
+        self.middleware.iter().any(|middleware| middleware.streams_for(&request.path))
+    }
+
     pub(super) fn body_limit(&self, request: &Request) -> usize {
         let patterns = !self.statics.owns(&request.path);
         match self.routes.find(&request.path, &request.method, patterns) {

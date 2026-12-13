@@ -148,6 +148,7 @@ pub(crate) fn run_guarded(
         Ok(Err(error)) => error,
         Err(payload) => HttpError::from_panic(payload),
     };
+    res.break_stream();
     on_error(&error, req, res);
 }
 

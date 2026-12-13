@@ -40,6 +40,7 @@ pub(super) struct Connection {
     pub timer_at: Option<Instant>,
     pub websocket: Option<Box<Socket>>,
     pub in_flight: Option<ReplyTo>,
+    pub lent: bool,
     _permit: Permit,
 }
 
@@ -89,6 +90,7 @@ impl Connection {
             timer_at: None,
             websocket: None,
             in_flight: None,
+            lent: false,
         }
     }
 
@@ -99,6 +101,7 @@ impl Connection {
             && self.lingering.is_none()
             && self.websocket.is_none()
             && self.in_flight.is_none()
+            && !self.lent
     }
 
     pub fn reset_request(&mut self) {
@@ -108,6 +111,9 @@ impl Connection {
     }
 
     pub fn deadline(&self, config: &Config) -> Option<Instant> {
+        if self.lent {
+            return None;
+        }
         if let Some(deadline) = self.lingering {
             return Some(deadline);
         }

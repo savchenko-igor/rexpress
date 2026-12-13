@@ -7,6 +7,7 @@ mod router;
 mod routes;
 mod signal;
 mod static_files;
+mod stream;
 mod worker;
 
 use std::{
@@ -39,6 +40,8 @@ use proxies::TrustedProxies;
 use routes::{Endpoint, Routes};
 use static_files::{Mount, Mounts};
 pub use static_files::StaticFiles;
+pub(crate) use stream::Link;
+pub use stream::{BodyReader, BodyWriter};
 use worker::Worker;
 
 const STATIC_URL_PREFIX: &str = "/static";
@@ -114,6 +117,7 @@ struct Shared {
     active_connections: Arc<AtomicUsize>,
     next_socket_id: AtomicU64,
     outboxes: Vec<Mutex<Vec<Outgoing>>>,
+    returns: Vec<Mutex<Vec<stream::Returned>>>,
     wakers: Vec<Waker>,
     worker_start: Option<WorkerHook>,
     on_error: Box<ErrorHandler>,
@@ -252,6 +256,14 @@ impl HttpServer {
         self.add_middleware(Middleware::new(prefix, middleware_fn(middleware)));
     }
 
+    pub fn handle_requests<F, R>(&mut self, prefix: &str, handler: F)
+    where
+        F: Fn(&mut Request, &mut Response, Next<'_>) -> R + Send + Sync + 'static,
+        R: IntoResult,
+    {
+        self.add_middleware(Middleware::streaming(prefix, middleware_fn(handler)));
+    }
+
     pub fn register_handler<F, R>(&mut self, method: &str, path: &str, handler: F) -> &mut Self
     where
         F: Fn(&mut Request, &mut Response) -> R + Send + Sync + 'static,
@@ -306,6 +318,7 @@ impl HttpServer {
             active_connections: Arc::new(AtomicUsize::new(0)),
             next_socket_id: AtomicU64::new(1),
             outboxes: wakers.iter().map(|_| Mutex::default()).collect(),
+            returns: wakers.iter().map(|_| Mutex::default()).collect(),
             wakers,
             worker_start: self.worker_start,
             on_error: self.on_error,
@@ -398,6 +411,14 @@ impl Router {
         R: IntoResult,
     {
         self.add_middleware(Middleware::new(prefix, middleware_fn(middleware)));
+    }
+
+    pub fn handle_requests<F, R>(&mut self, prefix: &str, handler: F)
+    where
+        F: Fn(&mut Request, &mut Response, Next<'_>) -> R + Send + Sync + 'static,
+        R: IntoResult,
+    {
+        self.add_middleware(Middleware::streaming(prefix, middleware_fn(handler)));
     }
 
     pub fn register_handler<F, R>(&mut self, method: &str, path: &str, handler: F) -> &mut Self
@@ -598,6 +619,10 @@ impl Pipeline {
     pub(crate) fn max_body_size(&self, request: &Request) -> usize {
         self.shared.body_limit(request)
     }
+
+    pub(crate) fn streams(&self, request: &Request) -> bool {
+        self.shared.streams(request)
+    }
 }
 
 fn respond(
@@ -612,6 +637,7 @@ fn respond(
 
     let mut response = Response::new();
     response.views = views.cloned();
+    response.link = request.stream.as_ref().and_then(BodyReader::link);
     let chain = AssertUnwindSafe(|| Next::new(middleware, terminal, on_error).run(request, &mut response));
     if panic::catch_unwind(chain).is_err() {
         eprintln!("{} {} panicked -> 500", request.method, request.path);

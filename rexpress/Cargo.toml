@@ -3,6 +3,12 @@ name = "rexpress"
 description = "Lightweight multithreaded HTTP/1.1 and WebSocket server on mio in the Express style"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/savchenko-igor/rexpress"
+readme = "README.md"
+keywords = ["http", "server", "express", "websocket", "web"]
+categories = ["web-programming::http-server", "web-programming::websocket", "network-programming"]
 
 [features]
 default = ["serde"]

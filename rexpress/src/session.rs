@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
-    ffi::{c_uint, c_void},
+    ffi::{c_int, c_void},
     hash::BuildHasher,
     io,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -247,23 +247,13 @@ pub fn now_secs() -> u64 {
 }
 
 unsafe extern "C" {
-    fn getrandom(buf: *mut c_void, buflen: usize, flags: c_uint) -> isize;
+    fn getentropy(buf: *mut c_void, buflen: usize) -> c_int;
 }
 
 fn generate_id() -> String {
     let mut bytes = [0u8; 16];
-    let mut filled = 0;
-    while filled < bytes.len() {
-        let rest = &mut bytes[filled..];
-        let ret = unsafe { getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
-        if ret >= 0 {
-            filled += ret as usize;
-            continue;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            panic!("getrandom(2) failed: {err}");
-        }
+    if unsafe { getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        panic!("getentropy failed: {}", io::Error::last_os_error());
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

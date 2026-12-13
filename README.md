@@ -93,7 +93,7 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
 
 ## Features
 
-- Multi-core mode: one worker thread per CPU core, each with its own event loop and
+- Multi-core mode on Linux: one worker thread per CPU core, each with its own event loop and
   `SO_REUSEPORT` socket
 - Handler threads for handlers that wait on a database or another service, while the workers go
   on serving other connections
@@ -146,7 +146,8 @@ fn main() {
 `handle_incoming_connections` blocks until the server is stopped with Ctrl+C or SIGTERM.
 
 Requires Rust 1.88 or newer (edition 2024) and Linux with kernel 3.17 or newer and glibc 2.25 or
-newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
+newer (or musl 1.1.20), or macOS 10.12 or newer: session IDs come from `getentropy`. On macOS the
+server runs one worker (see [Workers and shutdown](#workers-and-shutdown)). On Windows, use WSL.
 
 ## Examples
 
@@ -1433,7 +1434,7 @@ server.get("/settings", |req, res| {
   decides what to answer. Without `enable_sessions`, `req.session()` and
   `req.existing_session()` return an error.
 - Session data is a map of strings and stays on the server. The session ID is 128 random bits
-  from `getrandom(2)`. rexpress sends it in the `SID` cookie (`Path=/`, `Max-Age=ttl_secs`,
+  from `getentropy`. rexpress sends it in the `SID` cookie (`Path=/`, `Max-Age=ttl_secs`,
   `HttpOnly`, `SameSite=Lax`) after a successful write or an extension, and clears the cookie
   after `destroy` of a stored session.
 - A session lives `ttl_secs` after it was last written or extended. When a handler loads a
@@ -1515,8 +1516,9 @@ server.on_worker_start(|worker| eprintln!("worker {worker} is ready"));
 
 - By default the server runs one worker. Each worker is a thread with its own event loop and
   its own listening socket on the same port (`SO_REUSEPORT`), and the kernel spreads new
-  connections between them. `SO_REUSEPORT` is used on x86, x86_64, aarch64, arm and riscv64;
-  on other architectures the server runs one worker.
+  connections between them. This works on Linux on x86, x86_64, aarch64, arm and riscv64.
+  Elsewhere, macOS included, `set_workers` falls back to one worker and says so at startup:
+  macOS has `SO_REUSEPORT`, but its kernel does not spread connections between the sockets.
 - Handlers run on their worker's event loop, like callbacks in Node.js: long blocking work in a
   handler holds up the other connections of that worker. [Handler threads](#handler-threads)
   take handlers off the event loop.

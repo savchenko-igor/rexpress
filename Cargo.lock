@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "auth-middleware"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rexpress",
  "serde",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "basic"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rexpress",
  "serde",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "handler-threads"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rexpress",
  "serde",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "http-proxy"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rexpress",
 ]
@@ -363,7 +363,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "react-ssr"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "deno_core_icudata",
  "rexpress",
@@ -401,7 +401,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rexpress"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "mio",
  "serde",
@@ -498,7 +498,7 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "spa"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rexpress",
  "serde",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "todo-api"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rexpress",
  "serde",
@@ -574,7 +574,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "uploads"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rexpress",
 ]
@@ -603,7 +603,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "websocket-chat"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rexpress",
 ]

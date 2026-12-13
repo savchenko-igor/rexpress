@@ -325,7 +325,7 @@ impl HttpServer {
 
         let mut workers = self.workers;
         if workers > 1 && !listener::REUSEPORT_SUPPORTED {
-            eprintln!("SO_REUSEPORT is not supported on this platform, running 1 worker");
+            eprintln!("SO_REUSEPORT is not used on this platform, running 1 worker");
             workers = 1;
         }
 

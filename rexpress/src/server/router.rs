@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{mem, path::Path, sync::Arc};
 
 use super::{
     STATIC_URL_PREFIX, Shared, allow_header, allowed, method_not_allowed, negotiate, not_found, respond,
@@ -13,12 +13,22 @@ use crate::{
 impl Shared {
     pub(super) fn dispatch(&self, worker: usize, mut request: Request) -> Response {
         request.worker = worker;
+        if self.trusted_proxies.trusts(request.ip) {
+            request.via_proxy = true;
+            request.ip = self.trusted_proxies.client_ip(request.ip, request.header("x-forwarded-for"));
+        }
+        if !self.state.is_empty() {
+            request.state = Some(Arc::clone(&self.state));
+        }
         let terminal = |req: &mut Request, res: &mut Response| {
             self.route(req, res);
             negotiate::finalize(req, res);
         };
         let mut response =
             respond(&self.middleware, &mut request, self.sessions.as_ref(), &terminal, &*self.on_error);
+        if let Some(upgrade) = response.upgrade.as_mut() {
+            upgrade.keep(mem::take(&mut request.locals), request.state.take());
+        }
         negotiate::finalize(&request, &mut response);
         response
     }

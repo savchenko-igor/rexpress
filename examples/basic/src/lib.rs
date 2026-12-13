@@ -9,6 +9,8 @@ pub use json_session_store::JsonFileSessionStore;
 
 const STATIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
 
+const SESSION_TTL_SECS: u64 = 30 * 60;
+
 #[derive(Serialize)]
 struct User {
     id: u32,
@@ -39,12 +41,13 @@ struct LoggedIn<'a> {
 struct Me<'a> {
     user: &'a str,
     login_time: &'a str,
+    login_ip: &'a str,
 }
 
 pub fn app(store: impl SessionStore + 'static) -> HttpServer {
     let mut server = HttpServer::new("127.0.0.1:7878");
 
-    server.enable_sessions(store, 30 * 60);
+    server.enable_sessions(store, SESSION_TTL_SECS);
     server.set_static_directory(STATIC_DIR);
 
     server.get("/", |_req, res| Ok(res.send_file(page("index.html"))?));
@@ -136,9 +139,12 @@ fn login(req: &mut Request, res: &mut Response) -> rexpress::Result {
     if name.is_empty() {
         return Err(HttpError::bad_request("empty name"));
     }
+    let ip = req.ip().to_string();
     let mut session = req.session()?;
     session.regenerate_id()?;
-    session.set([("user", name.clone()), ("login_time", format_http_date(SystemTime::now()))])?;
+    let now = format_http_date(SystemTime::now());
+    session.set([("user", name.clone()), ("login_time", now), ("login_ip", ip)])?;
+    res.cookie("user", &name).max_age(SESSION_TTL_SECS);
     res.json(&LoggedIn { user: &name });
     Ok(())
 }
@@ -149,7 +155,8 @@ fn me(req: &mut Request, res: &mut Response) -> rexpress::Result {
         return Err(HttpError::unauthorized("not logged in"));
     };
     let login_time = session.as_ref().and_then(|s| s.get("login_time")).unwrap_or_default();
-    res.json(&Me { user, login_time });
+    let login_ip = session.as_ref().and_then(|s| s.get("login_ip")).unwrap_or_default();
+    res.json(&Me { user, login_time, login_ip });
     Ok(())
 }
 
@@ -157,6 +164,7 @@ fn logout(req: &mut Request, res: &mut Response) -> rexpress::Result {
     if let Some(mut session) = req.existing_session()? {
         session.destroy()?;
     }
+    res.clear_cookie("user");
     res.json_text(r#"{"ok":true}"#);
     Ok(())
 }

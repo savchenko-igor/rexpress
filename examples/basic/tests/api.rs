@@ -106,10 +106,12 @@ fn login_me_logout() {
     let login = browser.post("/api/login").body("alice").send();
     login.expect_status(200);
     assert_eq!(login.text(), r#"{"user":"alice"}"#);
+    assert_eq!(browser.cookie("user").as_deref(), Some("alice"), "the cookie for the home page");
 
     let me = browser.get("/api/me").send();
     me.expect_status(200);
     assert_eq!(me.json().get("user").and_then(|v| v.as_str()), Some("alice"));
+    assert_eq!(me.json().get("login_ip").and_then(|v| v.as_str()), Some("127.0.0.1"), "the test client's address");
 
     browser.get("/login").send().expect_status(303).expect_header("location", "/account");
     let account = browser.get("/account").send();
@@ -117,8 +119,28 @@ fn login_me_logout() {
     assert!(account.text().contains("Hello, alice"));
 
     browser.post("/api/logout").send().expect_status(200);
+    assert_eq!(browser.cookie("user"), None, "logout clears the cookie");
     browser.get("/api/me").send().expect_status(401);
     browser.get("/account").send().expect_status(303).expect_header("location", "/login");
+}
+
+fn login_ip(browser: &TestAgent) -> Option<String> {
+    browser.get("/api/me").send().json().get("login_ip").and_then(|v| v.as_str()).map(str::to_owned)
+}
+
+#[test]
+fn behind_a_trusted_proxy_the_login_address_is_the_clients() {
+    let mut server = app(MemorySessionStore::new());
+    server.set_trusted_proxies(["127.0.0.1"]);
+    let behind_nginx = TestClient::new(server);
+    let browser = behind_nginx.agent();
+    browser.post("/api/login").header("X-Forwarded-For", "203.0.113.7").body("alice").send().expect_status(200);
+    assert_eq!(login_ip(&browser).as_deref(), Some("203.0.113.7"));
+
+    let direct = client();
+    let browser = direct.agent();
+    browser.post("/api/login").header("X-Forwarded-For", "203.0.113.7").body("alice").send().expect_status(200);
+    assert_eq!(login_ip(&browser).as_deref(), Some("127.0.0.1"));
 }
 
 fn visits(browser: &TestAgent) -> Option<f64> {
@@ -143,6 +165,7 @@ fn a_name_with_markup_is_escaped_in_json_and_html() {
     let name = r#"<b>"bob"</b>"#;
 
     browser.post("/api/login").body(name).send().expect_status(200);
+    assert_eq!(browser.cookie("user").as_deref(), Some("%3Cb%3E%22bob%22%3C%2Fb%3E"));
 
     let me = browser.get("/api/me").send();
     assert_eq!(me.json().get("user").and_then(|v| v.as_str()), Some(name));

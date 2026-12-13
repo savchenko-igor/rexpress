@@ -1,6 +1,13 @@
-use std::{borrow::Cow, collections::HashMap, ops::Index, sync::Arc};
+use std::{
+    any::Any,
+    borrow::Cow,
+    collections::HashMap,
+    net::IpAddr,
+    ops::Index,
+    sync::{Arc, OnceLock},
+};
 
-use super::form;
+use super::{AppState, Locals, cookie, form};
 #[cfg(feature = "serde")]
 use crate::HttpError;
 use crate::session::{self, CookieUpdate, SESSION_COOKIE, Session, SessionHandle, Sessions, StoreError};
@@ -20,17 +27,47 @@ pub struct Request {
     pub(crate) headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub params: Params,
-    pub locals: HashMap<String, String>,
+    pub locals: Locals,
+    pub(crate) state: Option<Arc<AppState>>,
     pub(crate) sessions: Option<Arc<Sessions>>,
     pub(crate) session: Option<Session>,
     pub(crate) session_loaded: bool,
     pub(crate) cookie_update: CookieUpdate,
     pub(crate) worker: usize,
+    pub(crate) cookies: OnceLock<Vec<(String, String)>>,
+    pub(crate) ip: IpAddr,
+    pub(crate) via_proxy: bool,
 }
 
 impl Request {
     pub fn worker(&self) -> usize {
         self.worker
+    }
+
+    pub fn state<T: Any + Send + Sync>(&self) -> Arc<T> {
+        AppState::expect(self.state.as_deref(), "req.state")
+    }
+
+    pub fn ip(&self) -> IpAddr {
+        self.ip
+    }
+
+    pub fn protocol(&self) -> &str {
+        self.forwarded("x-forwarded-proto").unwrap_or("http")
+    }
+
+    pub fn hostname(&self) -> Option<&str> {
+        let host = self.forwarded("x-forwarded-host").or_else(|| self.header("host")).filter(|h| !h.is_empty())?;
+        let port_from = if host.starts_with('[') { host.find(']').unwrap_or(0) } else { 0 };
+        Some(host[port_from..].find(':').map_or(host, |colon| &host[..port_from + colon]))
+    }
+
+    fn forwarded(&self, name: &str) -> Option<&str> {
+        if !self.via_proxy {
+            return None;
+        }
+        let first = self.header(name)?.split(',').next().unwrap_or_default().trim();
+        (!first.is_empty()).then_some(first)
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -80,11 +117,11 @@ impl Request {
     }
 
     pub fn cookie(&self, name: &str) -> Option<&str> {
-        self.header("cookie")?
-            .split(';')
-            .filter_map(|pair| pair.trim().split_once('='))
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value)
+        self.cookies
+            .get_or_init(|| cookie::parse(self.header("cookie").unwrap_or_default()))
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
     }
 
     pub fn session(&mut self) -> Result<SessionHandle<'_>, StoreError> {

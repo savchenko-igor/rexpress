@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     fs::File,
     io::{self, IoSlice, Read, Seek, SeekFrom, Write},
-    net::Shutdown,
+    net::{IpAddr, Shutdown},
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc,
@@ -26,6 +26,7 @@ const MAX_IOVECS: usize = 8;
 pub(super) struct Connection {
     pub token: Token,
     pub stream: TcpStream,
+    pub peer: IpAddr,
     pub read_buf: Vec<u8>,
     pub parser: RequestParser,
     pub out: OutQueue,
@@ -68,12 +69,13 @@ impl Drop for Permit {
 }
 
 impl Connection {
-    pub fn new(token: Token, stream: TcpStream, permit: Permit) -> Self {
+    pub fn new(token: Token, stream: TcpStream, peer: IpAddr, permit: Permit) -> Self {
         let now = Instant::now();
         Self {
             _permit: permit,
             token,
             stream,
+            peer,
             read_buf: Vec::new(),
             parser: RequestParser::default(),
             out: OutQueue::default(),

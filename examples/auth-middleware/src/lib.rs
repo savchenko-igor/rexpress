@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
 
@@ -24,6 +24,11 @@ struct Account {
 
 struct Users {
     accounts: Mutex<HashMap<&'static str, Account>>,
+}
+
+struct User {
+    login: String,
+    name: String,
 }
 
 impl Users {
@@ -61,11 +66,10 @@ impl Users {
 }
 
 pub fn app() -> HttpServer {
-    let users = Arc::new(Users::new());
-
     let mut server = HttpServer::new("127.0.0.1:7880");
     server.enable_sessions(MemorySessionStore::new(), 30 * 60);
     server.set_static_directory(STATIC_DIR);
+    server.set_state(Users::new());
 
     server.use_middleware("/", log_request);
     server.use_middleware("/account", require_login);
@@ -73,12 +77,9 @@ pub fn app() -> HttpServer {
     server.get("/", |_req, res| res.html(HOME_PAGE));
     server.get("/account", |_req, res| res.redirect(ACCOUNT_PATH));
 
-    let u = Arc::clone(&users);
-    server.route(LOGIN_PATH).get(login_page).post(move |req, res| login(req, res, &u));
-    let u = Arc::clone(&users);
-    server.get(ACCOUNT_PATH, move |req, res| account_page(req, res, &u));
-    let u = Arc::clone(&users);
-    server.post("/account/changeName", move |req, res| change_name(req, res, &u));
+    server.route(LOGIN_PATH).get(login_page).post(login);
+    server.get(ACCOUNT_PATH, account_page);
+    server.post("/account/changeName", change_name);
     server.post("/account/logout", logout);
 
     server
@@ -104,7 +105,8 @@ fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {
     };
     match login {
         Some(login) => {
-            req.locals.insert("login".to_owned(), login);
+            let name = req.state::<Users>().name(&login).unwrap_or_default();
+            req.locals.insert("user", User { login, name });
             next.run(req, res);
         }
         None if matches!(req.method.as_str(), "GET" | "HEAD") => {
@@ -123,7 +125,8 @@ fn login_page(req: &mut Request, res: &mut Response) {
     res.html(render_login(&next, ""));
 }
 
-fn login(req: &mut Request, res: &mut Response, users: &Users) {
+fn login(req: &mut Request, res: &mut Response) {
+    let users = req.state::<Users>();
     let form = req.form();
     let next = safe_next(form.get("next").map(String::as_str));
     let login = form.get("login").map(String::as_str).unwrap_or_default();
@@ -146,13 +149,14 @@ fn login(req: &mut Request, res: &mut Response, users: &Users) {
     }
 }
 
-fn account_page(req: &mut Request, res: &mut Response, users: &Users) {
-    let login = req.locals.get("login").cloned().unwrap_or_default();
-    let name = users.name(&login).unwrap_or_default();
+fn account_page(req: &mut Request, res: &mut Response) {
+    let Some(user) = req.locals.get::<User>("user") else {
+        return res.redirect(LOGIN_PATH);
+    };
     res.html(
         ACCOUNT_PAGE
-            .replace("{{login}}", &html_escape(&login))
-            .replace("{{name}}", &html_escape(&name)),
+            .replace("{{login}}", &html_escape(&user.login))
+            .replace("{{name}}", &html_escape(&user.name)),
     );
 }
 
@@ -167,17 +171,17 @@ struct Renamed<'a> {
     name: &'a str,
 }
 
-fn change_name(req: &mut Request, res: &mut Response, users: &Users) -> rexpress::Result {
-    let login = req.locals.get("login").cloned().unwrap_or_default();
+fn change_name(req: &mut Request, res: &mut Response) -> rexpress::Result {
+    let user = req.locals.get::<User>("user").ok_or_else(|| HttpError::unauthorized("log in first"))?;
     let name = req.json::<NameChange>()?.name.trim().to_owned();
 
     if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
         return Err(HttpError::bad_request(format!("name must be 1 to {MAX_NAME_LEN} characters")));
     }
-    if !users.rename(&login, name.clone()) {
+    if !req.state::<Users>().rename(&user.login, name.clone()) {
         return Err(HttpError::not_found("account not found"));
     }
-    res.json(&Renamed { login: &login, name: &name });
+    res.json(&Renamed { login: &user.login, name: &name });
     Ok(())
 }
 

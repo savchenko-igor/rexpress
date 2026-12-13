@@ -176,7 +176,7 @@ impl Worker {
                 return;
             };
             match listener.accept() {
-                Ok((mut stream, _addr)) => {
+                Ok((mut stream, addr)) => {
                     let config = &self.shared.config;
                     let Some(permit) = Permit::acquire(&self.shared.active_connections, config.max_connections) else {
                         let _ = stream.write(BUSY_RESPONSE);
@@ -192,7 +192,7 @@ impl Worker {
                         .register(&mut stream, token, Interest::READABLE | Interest::WRITABLE)
                         .is_ok()
                     {
-                        let mut conn = Connection::new(token, stream, permit);
+                        let mut conn = Connection::new(token, stream, addr.ip().to_canonical(), permit);
                         self.schedule(&mut conn);
                         self.connections.insert(token, conn);
                     }
@@ -381,9 +381,10 @@ impl Worker {
                     let response = Response::with_text(status, http::reason_phrase(status));
                     self.queue_response(conn, response, false, false, Version::Http11, false);
                 }
-                Parse::Complete(request, consumed) => {
+                Parse::Complete(mut request, consumed) => {
                     conn.read_buf.drain(..consumed);
                     conn.request_started = None;
+                    request.ip = conn.peer;
 
                     let keep_alive =
                         request.keep_alive() && !conn.close_after_write && self.shutdown_deadline.is_none();

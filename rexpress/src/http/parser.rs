@@ -1,7 +1,11 @@
-use std::{collections::HashMap, mem};
+use std::{
+    mem,
+    net::{IpAddr, Ipv4Addr},
+    sync::OnceLock,
+};
 
 use super::{
-    path,
+    Locals, path,
     request::{Params, Request, Version},
 };
 use crate::session::CookieUpdate;
@@ -262,12 +266,16 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
         headers,
         body: Vec::new(),
         params: Params::default(),
-        locals: HashMap::new(),
+        locals: Locals::default(),
+        state: None,
         sessions: None,
         session: None,
         session_loaded: false,
         cookie_update: CookieUpdate::Keep,
         worker: 0,
+        cookies: OnceLock::new(),
+        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        via_proxy: false,
     };
     Ok(Head { request, framing, expect_continue })
 }

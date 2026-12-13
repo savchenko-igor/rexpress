@@ -2,6 +2,7 @@ mod connection;
 mod listener;
 mod negotiate;
 mod pool;
+mod proxies;
 mod router;
 mod routes;
 mod signal;
@@ -9,6 +10,7 @@ mod static_files;
 mod worker;
 
 use std::{
+    any::Any,
     collections::{BTreeSet, HashMap},
     fs,
     net::SocketAddr,
@@ -27,12 +29,13 @@ use mio::{Interest, Poll, Token, Waker};
 
 use crate::{
     error::{ErrorHandler, HttpError, IntoResult, default_error_handler},
-    http::{Request, Response},
+    http::{AppState, Request, Response, SameSite},
     middleware::{Middleware, Next},
     session::{CookieUpdate, SESSION_COOKIE, SessionStore, Sessions},
     websocket::{self, Event, WebSocket},
 };
 use pool::HandlerPool;
+use proxies::TrustedProxies;
 use routes::Routes;
 use worker::Worker;
 
@@ -97,6 +100,8 @@ struct Shared {
     middleware: Vec<Middleware>,
     static_dir: Option<Arc<Path>>,
     sessions: Option<Arc<Sessions>>,
+    trusted_proxies: TrustedProxies,
+    state: Arc<AppState>,
     active_connections: Arc<AtomicUsize>,
     next_socket_id: AtomicU64,
     outboxes: Vec<Mutex<Vec<Outgoing>>>,
@@ -132,6 +137,8 @@ pub struct HttpServer {
     middleware: Vec<Middleware>,
     static_dir: Option<PathBuf>,
     sessions: Option<Sessions>,
+    trusted_proxies: TrustedProxies,
+    state: AppState,
     worker_start: Option<WorkerHook>,
     on_error: Box<ErrorHandler>,
 }
@@ -152,6 +159,8 @@ impl HttpServer {
             middleware: Vec::new(),
             static_dir: None,
             sessions: None,
+            trusted_proxies: TrustedProxies::default(),
+            state: AppState::default(),
             worker_start: None,
             on_error: Box::new(default_error_handler),
         }
@@ -195,6 +204,14 @@ impl HttpServer {
 
     pub fn enable_sessions<S: SessionStore + 'static>(&mut self, store: S, ttl_secs: u64) {
         self.sessions = Some(Sessions { store: Box::new(store), ttl_secs });
+    }
+
+    pub fn set_trusted_proxies<S: AsRef<str>>(&mut self, proxies: impl IntoIterator<Item = S>) {
+        self.trusted_proxies = TrustedProxies::new(proxies);
+    }
+
+    pub fn set_state<T: Any + Send + Sync>(&mut self, value: T) {
+        self.state.insert(value);
     }
 
     pub fn on_worker_start<F>(&mut self, hook: F)
@@ -272,6 +289,8 @@ impl HttpServer {
             middleware: self.middleware,
             static_dir: self.static_dir.map(Arc::from),
             sessions: self.sessions.map(Arc::new),
+            trusted_proxies: self.trusted_proxies,
+            state: Arc::new(self.state),
             active_connections: Arc::new(AtomicUsize::new(0)),
             next_socket_id: AtomicU64::new(1),
             outboxes: wakers.iter().map(|_| Mutex::default()).collect(),
@@ -430,22 +449,20 @@ fn respond(
         response = Response::with_json(500, r#"{"error":"internal server error"}"#);
     }
 
-    if let Some(cookie) = session_cookie(request) {
-        response.headers.push(("Set-Cookie".to_owned(), cookie));
-    }
+    set_session_cookie(request, &mut response);
     response
 }
 
-fn session_cookie(request: &Request) -> Option<String> {
-    let ttl = request.sessions.as_ref()?.ttl_secs;
-    match request.cookie_update {
-        CookieUpdate::Keep => None,
-        CookieUpdate::Set => {
-            let id = request.session.as_ref()?.id();
-            Some(format!("{SESSION_COOKIE}={id}; Path=/; Max-Age={ttl}; HttpOnly; SameSite=Lax"))
-        }
-        CookieUpdate::Clear => Some(format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")),
-    }
+fn set_session_cookie(request: &Request, response: &mut Response) {
+    let Some(sessions) = &request.sessions else {
+        return;
+    };
+    let (id, max_age) = match (request.cookie_update, &request.session) {
+        (CookieUpdate::Set, Some(session)) => (session.id(), sessions.ttl_secs),
+        (CookieUpdate::Clear, _) => ("", 0),
+        _ => return,
+    };
+    response.cookie(SESSION_COOKIE, id).max_age(max_age).http_only().same_site(SameSite::Lax);
 }
 
 fn allow_header<'a>(methods: impl Iterator<Item = &'a str>) -> String {

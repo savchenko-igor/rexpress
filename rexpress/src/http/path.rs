@@ -14,7 +14,7 @@ pub(crate) fn normalize(raw: &str) -> Option<String> {
     Some(path)
 }
 
-fn decode(segment: &str) -> Option<String> {
+pub(super) fn decode(segment: &str) -> Option<String> {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

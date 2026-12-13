@@ -122,7 +122,7 @@ mod tests {
         let handler_log = Arc::clone(&log);
         let terminal = move |req: &mut Request, res: &mut Response| {
             handler_log.lock().unwrap().push("handler");
-            res.text(req.locals.get("user").cloned().unwrap_or_default());
+            res.text(req.locals.get::<String>("user").cloned().unwrap_or_default());
         };
 
         assert_eq!(run(&chain, &terminal, "/account/secret").status, 401);

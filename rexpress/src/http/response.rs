@@ -1,6 +1,6 @@
 use std::{borrow::Cow, fs::File, io, path::Path, time::UNIX_EPOCH};
 
-use super::date::format_http_date;
+use super::{cookie::Cookie, date::format_http_date};
 use crate::websocket::Upgrade;
 
 const HTML: &str = "text/html; charset=utf-8";
@@ -173,6 +173,16 @@ impl Response {
         }
         self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         self
+    }
+
+    pub fn cookie(&mut self, name: &str, value: impl AsRef<str>) -> Cookie<'_> {
+        Cookie::new(&mut self.headers, name, value.as_ref())
+    }
+
+    pub fn clear_cookie(&mut self, name: &str) -> Cookie<'_> {
+        let mut cookie = Cookie::new(&mut self.headers, name, "");
+        cookie.max_age(0);
+        cookie
     }
 
     pub fn send(&mut self, body: impl SendBody) {

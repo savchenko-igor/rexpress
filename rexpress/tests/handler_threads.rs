@@ -5,7 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rexpress::{HttpServer, MemorySessionStore, client, websocket::Event};
+use rexpress::{
+    HttpServer, MemorySessionStore, client,
+    websocket::{Event, Message},
+};
 
 fn serve(threads: usize, routes: impl FnOnce(&mut HttpServer)) -> String {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -133,12 +136,21 @@ fn streams_head_sessions_and_the_worker_index_work_on_handler_threads() {
     assert_eq!(second.text(), "visit 2 on worker 0");
 }
 
+struct Suffix(&'static str);
+
 #[test]
 fn a_websocket_opens_through_the_handler_threads_and_runs_on_the_worker() {
     let url = serve(2, |server| {
+        server.set_state(Suffix("!"));
+        server.use_middleware("/echo", |req, res, next| {
+            req.locals.insert("prefix", "re: ");
+            next.run(req, res);
+        });
         server.register_websocket("/echo", |ws, event| {
-            if let Event::Message(message) = event {
-                ws.send(message);
+            if let Event::Message(Message::Text(text)) = event {
+                let prefix = ws.locals().get::<String>("prefix").cloned().unwrap_or_default();
+                let reply = format!("{prefix}{text}{}", ws.state::<Suffix>().0);
+                ws.send(reply);
             }
         });
     });
@@ -163,7 +175,8 @@ fn a_websocket_opens_through_the_handler_threads_and_runs_on_the_worker() {
     frame.extend_from_slice(&mask);
     frame.extend(b"hi".iter().zip(mask).map(|(byte, key)| byte ^ key));
     stream.write_all(&frame).unwrap();
-    let mut echo = [0; 4];
+    let mut echo = [0; 9];
     stream.read_exact(&mut echo).unwrap();
-    assert_eq!(echo, [0x81, 2, b'h', b'i']);
+    assert_eq!(&echo[..2], [0x81, 7], "an unmasked text frame of 7 bytes");
+    assert_eq!(&echo[2..], b"re: hi!", "the locals of the handshake and the app's state");
 }

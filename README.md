@@ -16,7 +16,8 @@ JSON goes through [serde](https://serde.rs).
 **Writing an app**
 - [Routing](#routing): `server.get("/users/:id", ...)`, [route parameters](#route-parameters),
   [shared state](#shared-state)
-- [Request](#request) and [Response](#response): what a handler reads and sends
+- [Request](#request) and [Response](#response): what a handler reads and sends,
+  [cookies](#cookies)
 - [Middleware](#middleware): code that runs before handlers, such as a login check
 - [Errors](#errors): `?`, `HttpError` and `on_error`
 - [WebSocket](#websocket)
@@ -29,6 +30,7 @@ JSON goes through [serde](https://serde.rs).
 - [Workers and shutdown](#workers-and-shutdown): one thread per core, Ctrl+C
 - [Handler threads](#handler-threads): handlers that wait on a database
 - [Timeouts and limits](#timeouts-and-limits)
+- [Behind a proxy](#behind-a-proxy): nginx in front, the client's address
 
 **Testing and measuring**
 - [Testing your app](#testing-your-app): requests without a port, like supertest
@@ -62,6 +64,10 @@ JSON goes through [serde](https://serde.rs).
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
 | `app.use("/static", express.static("public"))` | `server.set_static_directory("public")` |
 | `req.session` with `express-session` | `req.session()` after `server.enable_sessions(MemorySessionStore::new(), ttl_secs)` |
+| `res.cookie("user", name, { maxAge: 1800000 })`, `res.clearCookie("user")` | `res.cookie("user", &name).max_age(30 * 60)`, `res.clear_cookie("user")`; see [Cookies](#cookies) |
+| `res.locals.user = user` in a middleware | `req.locals.insert("user", user)`, then `req.locals.get::<User>("user")`; see [Middleware](#middleware) |
+| a database pool shared by the handlers, or `app.locals` | `server.set_state(pool)`, then `req.state::<Pool>()`; see [Shared state](#shared-state) |
+| `req.ip` with `app.set("trust proxy", "loopback")` | `req.ip()` with `server.set_trusted_proxies(["127.0.0.1"])`; see [Behind a proxy](#behind-a-proxy) |
 | `cluster` module, one process per core | `server.set_workers(HttpServer::available_cores())`, one thread per core |
 | `app.listen(8080)` | `HttpServer::new("0.0.0.0:8080")`, then `server.handle_incoming_connections()` |
 | supertest: `request(app).get("/").expect(200)` | `TestClient::new(app()).get("/").send().expect_status(200)`, see [Testing your app](#testing-your-app) |
@@ -79,7 +85,9 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
 - Static files with `Content-Type`, `ETag` / `304`, single-range `Range` requests and gzip
 - Express-style routing: `server.get`, `server.post`, ..., `server.all` and `server.route`,
   with parameters `/users/:id` and wildcards `/files/*path`
-- Express-style middleware by path prefix
+- Express-style middleware by path prefix, which passes values of any type to the handler in
+  `req.locals`
+- App-wide state, such as a database pool, that every handler reads with `req.state::<T>()`
 - Handlers and middleware that return `rexpress::Result`, and `HttpError` for answers such as
   `404`
 - JSON with structs through serde: `res.json(&todo)`, `req.json::<NewTodo>()`,
@@ -88,6 +96,8 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
   redirects
 - WebSocket on the same port, with broadcast to every connected client across all workers
 - Server-side sessions in memory or in your own storage
+- Cookies with Express's options: `res.cookie("user", &name).max_age(30 * 60).http_only()`
+- The client's address, `req.ip()`, also behind nginx and other proxies
 - Slowloris timeouts, a connection limit, graceful shutdown on Ctrl+C and SIGTERM
 - A per-worker startup hook for thread-local resources such as a warm V8 isolate
 - A test client that sends requests into the app in-process, like supertest
@@ -119,7 +129,7 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 
 | Example | Address | What it shows |
 |---|---|---|
-| `basic` | http://127.0.0.1:7878 | Pages, login and logout, JSON API, NDJSON streaming, static files, sessions stored as JSON files |
+| `basic` | http://127.0.0.1:7878 | Pages, login and logout with a cookie for the page's JavaScript and the client's address, JSON API, NDJSON streaming, static files, sessions stored as JSON files |
 | `react-ssr` | http://127.0.0.1:7879 | React rendered in V8 inside the server, hydration in the browser, sessions in memory |
 | `websocket-chat` | http://127.0.0.1:7881 | Chat in the browser over WebSocket, broadcast to every open tab, online counter |
 | `auth-middleware` | http://127.0.0.1:7880 | Middleware that sends visitors who are not logged in to a login form, account page, name change over a JSON API, request logging, sessions in memory |
@@ -232,7 +242,34 @@ server.get("/docs/*page", |req, res| {
 
 ### Shared state
 
-Handlers are shared by all worker threads, so shared state goes into `Arc`, atomics or a `Mutex`.
+Values that every request needs, such as a database pool or the app's configuration, go into the
+app's state, like `app.locals` in Express. `server.set_state(value)` adds one value of each type,
+and `req.state::<T>()` reads it in any handler or middleware:
+
+```rust
+struct Config {
+    greeting: String,
+}
+
+server.set_state(Config { greeting: "Hello".to_owned() });
+
+server.get("/hello", |req, res| {
+    let config = req.state::<Config>();
+    res.text(format!("{}, world", config.greeting));
+});
+```
+
+- All requests on all worker and handler threads share the value, so data that changes goes
+  into a `Mutex` or an atomic inside it, as the users of
+  [examples/auth-middleware](examples/auth-middleware/src/lib.rs) do.
+- `req.state::<T>()` returns an `Arc<T>`, so it does not borrow the request: `req.session()` can
+  come after it.
+- A second `set_state` with the same type replaces the value. Pass the value itself, not an
+  `Arc`: rexpress keeps it in one.
+- A type that the app did not add panics, and the client gets `500` with the type in the log.
+- `ws.state::<T>()` reads the state in a [WebSocket](#websocket) handler.
+
+A closure can also capture what it needs, in an `Arc`, atomics or a `Mutex`.
 [examples/todo-api](examples/todo-api/src/lib.rs) keeps its list in an `Arc<Mutex<...>>`.
 
 ```rust
@@ -258,12 +295,15 @@ server.get("/hits", move |_req, res| {
 | `req.body`, `req.body_str()` | Body as bytes, or as text (invalid UTF-8 is replaced) |
 | `req.header("content-type")` | Header value; the name is case-insensitive. A header sent several times has its values joined with `, `, or `; ` for `Cookie` |
 | `req.headers()` | All headers in the order they came, with lowercase names, like `req.headers` in Express |
-| `req.cookie("name")` | Cookie value |
+| `req.cookie("name")` | Cookie value, decoded like `req.cookies.name` after `cookie-parser` in Express: `Ann Smith` for `user=Ann%20Smith` |
+| `req.ip()` | Client's address, an `IpAddr`, like `req.ip` in Express; behind nginx see [Behind a proxy](#behind-a-proxy) |
+| `req.protocol()`, `req.hostname()` | `http`, and the host name from `Host` without the port, like `req.protocol` and `req.hostname` in Express; a trusted proxy can forward others |
 | `req.query_param("next")` | Decoded value of a query string parameter, like `req.query.next` in Express |
 | `req.form()` | Body decoded as `application/x-www-form-urlencoded` into a `HashMap<String, String>`, like `express.urlencoded()` |
 | `req.json::<T>()`, `req.query_as::<T>()` | Body or query string read into a struct; see [JSON](#json) |
 | `req.session()`, `req.existing_session()` | Session of the request, loaded from the store on first use; see [Sessions](#sessions) |
-| `req.locals` | `HashMap<String, String>` for passing values from middleware to the handler |
+| `req.locals` | Data that the request carries from one middleware layer to the next and to the handler while it is handled, by name and of any type: `req.locals.insert("user", user)`, `req.locals.get::<User>("user")`; see [Middleware](#middleware) |
+| `req.state::<T>()` | A value of the app's state, such as a database pool, shared by all requests; see [Shared state](#shared-state) |
 | `req.worker()` | Index of the worker thread that took the connection, also when the handler runs on a [handler thread](#handler-threads) |
 
 ```rust
@@ -285,6 +325,7 @@ The handler gets `res`, a response with status `200` and no body, and fills it i
 | `res.content_type(value)` | Sets `Content-Type` |
 | `res.set_header(name, value)`, `res.remove_header(name)`, `res.header(name)` | Set, remove or read a header, like `res.set` and `res.get` in Express. `Content-Type` is the same as `res.content_type` |
 | `res.append_header(name, value)` | Adds a header next to those with the same name, like `res.append` in Express: two `Set-Cookie` headers send two cookies |
+| `res.cookie(name, value)`, `res.clear_cookie(name)` | Set or remove a cookie, like `res.cookie` and `res.clearCookie` in Express; see [Cookies](#cookies) |
 | `res.send(body)` | Sends a string, a `Vec<u8>` buffer, a `&[u8]` slice or a byte array such as `b"..."`; unless a content type is set, strings go as `text/html` and bytes as `application/octet-stream` |
 | `res.text(body)`, `res.html(body)` | Send a string as `text/plain` or `text/html` |
 | `res.json(&value)`, `res.json_text(text)` | Send a struct or any other `Serialize` value as JSON, or ready JSON text; see [JSON](#json) |
@@ -337,6 +378,45 @@ gzip when the client accepts it and the body is 512 bytes to 16 MiB (files sent 
 `res.send_file` or from the static directory: up to 1 MiB), unless the response already has
 `Content-Encoding` or gzip does not make it smaller. Streamed bodies are sent as they are.
 
+### Cookies
+
+`res.cookie(name, value)` sets a cookie with `Path=/`, like `res.cookie` in Express. The options
+are methods that chain:
+
+```rust
+use rexpress::SameSite;
+
+server.post("/theme", |req, res| {
+    let theme = req.body_str().into_owned();
+    res.cookie("theme", &theme).max_age(365 * 24 * 60 * 60).same_site(SameSite::Lax);
+    res.text(format!("Theme: {theme}"));
+});
+
+server.get("/theme", |req, res| res.text(req.cookie("theme").unwrap_or("light")));
+
+server.post("/theme/reset", |_req, res| {
+    res.clear_cookie("theme");
+});
+```
+
+| Method | Attribute |
+|---|---|
+| `.max_age(secs)` | `Max-Age`: how long the browser keeps the cookie, in seconds (`maxAge` in Express is in milliseconds). Without it the cookie lasts until the browser closes |
+| `.path("/admin")` | `Path`: only requests under this path get the cookie; `/` by default |
+| `.domain("example.com")` | `Domain`: subdomains get the cookie too |
+| `.http_only()` | `HttpOnly`: JavaScript in the page cannot read the cookie |
+| `.secure()` | `Secure`: the cookie goes only over HTTPS |
+| `.same_site(SameSite::Lax)` | `SameSite`: `Strict`, `Lax` or `None`; browsers accept `None` only with `.secure()` |
+
+- The value is percent-encoded like `encodeURIComponent`, as Express does it, so any text goes
+  through: `Ann Smith` goes as `Ann%20Smith`, and `req.cookie("user")` decodes it back.
+- `res.clear_cookie(name)` sends the cookie empty with `Max-Age=0`. A cookie set with `.path()`
+  or `.domain()` is removed with the same ones.
+- A cookie name with a space or another character that a name may not have, or `;` in a path or a
+  domain, panics, and the client gets `500`.
+- There are no signed cookies, like those of `cookie-parser` with a secret. Data that the client
+  must not change belongs in the [session](#sessions).
+
 ## Middleware
 
 A middleware is a closure `|req, res, next|` registered for a path prefix, like `app.use` in
@@ -344,6 +424,10 @@ Express:
 
 ```rust
 use rexpress::{Next, Request, Response};
+
+struct User {
+    login: String,
+}
 
 fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {
     let login = req
@@ -353,7 +437,7 @@ fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {
         .and_then(|session| session.get("login").map(str::to_owned));
     match login {
         Some(login) => {
-            req.locals.insert("login".to_owned(), login);
+            req.locals.insert("user", User { login });
             next.run(req, res);
         }
         None => res.redirect("/login"),
@@ -363,7 +447,7 @@ fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {
 server.use_middleware("/account", require_login);
 
 server.get("/account/index", |req, res| {
-    let login = req.locals.get("login").cloned().unwrap_or_default();
+    let login = req.locals.get::<User>("user").map_or("", |user| user.login.as_str());
     res.text(format!("Hello, {login}"));
 });
 ```
@@ -377,6 +461,15 @@ server.get("/account/index", |req, res| {
   prefix: handlers, static files, `OPTIONS`, `404` and `405`.
 - `next.run(req, res)` passes the request on to the next matching middleware and finally to
   the route. A middleware that does not call it ends the request with what it put into `res`.
+- `req.locals` stores and passes data between the middleware layers while the request is
+  handled, like `res.locals` in Express: a middleware puts in what it found, such as the login,
+  and the middleware after it and the handler read it, and so does the middleware around them
+  after `next.run`. Each request has its own `req.locals`, which is dropped after the response.
+- A value in `req.locals` may be a string, a number or a struct: anything that can go to
+  another thread, because with [handler threads](#handler-threads) the request moves to one.
+  `req.locals.get::<User>("user")` gives `Option<&User>`, and `get_mut` lets a later layer change
+  the value. A name holds one value, and a string literal is kept as a `String`. Asking for a
+  value with another type than it has panics, and the client gets `500`.
 - Code after `next.run` runs after the handler, with the final response in `res`: `304`,
   `206` and gzip are already applied, so `res.status_code()` is the status the client gets:
 
@@ -399,7 +492,7 @@ server.use_middleware("/", |req, res, next| {
   error status in `res`, so the middleware above that prints each request prints `401` or `500`.
 - [`examples/auth-middleware`](examples/auth-middleware/src/lib.rs) is a complete example: a
   middleware on `/account` lets `/account/login` through, sends other pages to the login form
-  and answers `401` to API calls, and the handlers use the login it puts into `req.locals`.
+  and answers `401` to API calls, and the handlers use the user it puts into `req.locals`.
 
 ## Errors
 
@@ -514,7 +607,7 @@ server.use_middleware("/ws", |req, res, next| {
         .and_then(|session| session.get("login").map(str::to_owned));
     match login {
         Some(login) => {
-            req.locals.insert("login".to_owned(), login);
+            req.locals.insert("login", login);
             next.run(req, res);
         }
         None => res.status(401).text("Log in first"),
@@ -523,8 +616,8 @@ server.use_middleware("/ws", |req, res, next| {
 
 server.register_websocket("/ws", |ws, event| {
     if event == Event::Open {
-        let greeting = format!("Hello, {}", ws.locals()["login"]);
-        ws.send(greeting);
+        let login = ws.locals().get::<String>("login").cloned().unwrap_or_default();
+        ws.send(format!("Hello, {login}"));
     }
 });
 ```
@@ -1010,7 +1103,7 @@ With handler threads:
   limits the queue too.
 - Graceful shutdown waits for the handlers that are running, up to the shutdown timeout.
 - WebSocket handlers stay on the event loop. The handshake goes through the middleware on a
-  handler thread.
+  handler thread, and the socket keeps the `req.locals` they put in.
 - `on_worker_start` does not run on handler threads: make a `thread_local` resource on its first
   use in each thread, or share one resource through an `Arc`.
 - The iterator that `res.stream` gets must be `Send`, because a handler thread makes the body and
@@ -1037,6 +1130,45 @@ With handler threads:
 The request line and headers are limited to 8 KiB (`431`), and the body to 1 MiB with
 `Content-Length` or chunked encoding (`413`). Raw input buffered for one connection is limited
 to 2 MiB; above that the connection is closed.
+
+## Behind a proxy
+
+`req.ip()` is the address of the connection. With nginx or a load balancer in front of the
+server, that is the proxy's address, and the proxy sends the client's address in
+`X-Forwarded-For`. Tell the server which proxies to believe, like `app.set("trust proxy", ...)`
+in Express:
+
+```rust
+server.set_trusted_proxies(["127.0.0.1", "10.0.0.0/8"]);
+
+server.get("/whoami", |req, res| {
+    res.text(format!("{} {} {}", req.ip(), req.protocol(), req.hostname().unwrap_or("-")));
+});
+```
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+- For a request from a trusted proxy, `req.ip()` reads `X-Forwarded-For` from the right and skips
+  the trusted proxies in it, as Express does: `6.6.6.6, 203.0.113.7` from nginx on `127.0.0.1`
+  gives `203.0.113.7`. The addresses to the left of the first untrusted one were written by the
+  client and are not used.
+- `req.protocol()` gives `X-Forwarded-Proto`, `https` when the proxy takes HTTPS, and
+  `req.hostname()` gives `X-Forwarded-Host` when the proxy sends one.
+- For other requests, and without `set_trusted_proxies`, the `X-Forwarded-*` headers are ignored,
+  because any client can send them.
+- An entry is an IPv4 or IPv6 address or network; anything else panics at startup.
+- The `basic` example reads the list from `TRUSTED_PROXIES`, as an app takes it from its
+  configuration: `TRUSTED_PROXIES=127.0.0.1 cargo run -p basic`. `/api/me` then gives the
+  client's address at login as `login_ip`.
+- An IPv4 client of a server that listens on IPv6, `[::]:8080`, has its IPv4 address: `1.2.3.4`,
+  not `::ffff:1.2.3.4` as in Node.js.
 
 ## Testing your app
 
@@ -1123,13 +1255,14 @@ fn login_me_logout() {
   headers `Date`, `Server`, `Connection`, `Content-Length` and `Transfer-Encoding` are not there.
 - `on_worker_start` runs once, as worker 0, when the client is created.
 - `set_handler_threads` changes nothing here: the client runs handlers on the test's thread.
+- Requests come from `127.0.0.1`, and that is what `req.ip()` gives.
 - Not covered: a WebSocket conversation (only the answer to the handshake), timeouts and
   keep-alive.
 
 The tests of the examples:
 
 - [examples/basic/tests/api.rs](examples/basic/tests/api.rs): the JSON API, pages, static files,
-  gzip, login and logout.
+  gzip, login and logout with the `user` cookie and the address at login.
 - [examples/auth-middleware/tests/login.rs](examples/auth-middleware/tests/login.rs): the
   middleware that sends visitors to the login form, login through the form, the `next` parameter
   that never leads to another site, the name change over JSON, escaping and logout.
@@ -1152,7 +1285,9 @@ cookies, `HEAD`, the request limits, `Range`, streams and failure messages.
 server on a real port and against fake servers.
 [rexpress/tests/handler_threads.rs](rexpress/tests/handler_threads.rs) and
 [rexpress/tests/shutdown.rs](rexpress/tests/shutdown.rs) test handler threads and graceful
-shutdown on a real port.
+shutdown on a real port. [rexpress/tests/cookies.rs](rexpress/tests/cookies.rs) tests
+`res.cookie` and `req.cookie`, and [rexpress/tests/client_address.rs](rexpress/tests/client_address.rs)
+tests `req.ip()` with and without trusted proxies.
 
 ## Project layout
 

@@ -1,7 +1,7 @@
 mod accept;
 
 use std::{
-    collections::HashMap,
+    any::Any,
     io::{self, Read, Write},
     mem,
     panic::{self, AssertUnwindSafe},
@@ -15,7 +15,7 @@ use tungstenite::{
     protocol::{CloseFrame, Role, WebSocket as Protocol, WebSocketConfig, frame::coding::CloseCode},
 };
 
-use crate::http::{Request, Response, Version};
+use crate::http::{AppState, Locals, Request, Response, Version};
 
 const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
@@ -83,8 +83,12 @@ impl WebSocket<'_> {
         &self.socket.path
     }
 
-    pub fn locals(&self) -> &HashMap<String, String> {
+    pub fn locals(&self) -> &Locals {
         &self.socket.locals
+    }
+
+    pub fn state<T: Any + Send + Sync>(&self) -> Arc<T> {
+        AppState::expect(self.socket.state.as_deref(), "ws.state")
     }
 
     pub fn send(&mut self, message: impl Into<Message>) {
@@ -103,7 +107,15 @@ impl WebSocket<'_> {
 pub(crate) struct Upgrade {
     handler: Handler,
     path: String,
-    locals: HashMap<String, String>,
+    locals: Locals,
+    state: Option<Arc<AppState>>,
+}
+
+impl Upgrade {
+    pub(crate) fn keep(&mut self, locals: Locals, state: Option<Arc<AppState>>) {
+        self.locals = locals;
+        self.state = state;
+    }
 }
 
 pub(crate) fn handshake(req: &Request, res: &mut Response, handler: &Handler) {
@@ -131,7 +143,8 @@ pub(crate) fn handshake(req: &Request, res: &mut Response, handler: &Handler) {
     res.upgrade = Some(Upgrade {
         handler: Arc::clone(handler),
         path: req.path.clone(),
-        locals: req.locals.clone(),
+        locals: Locals::default(),
+        state: None,
     });
 }
 
@@ -173,7 +186,8 @@ impl Write for Pipe {
 pub(crate) struct Socket {
     id: u64,
     path: String,
-    locals: HashMap<String, String>,
+    locals: Locals,
+    state: Option<Arc<AppState>>,
     handler: Handler,
     protocol: Protocol<Pipe>,
     ping_interval: Duration,
@@ -192,6 +206,7 @@ impl Socket {
             id,
             path: upgrade.path,
             locals: upgrade.locals,
+            state: upgrade.state,
             handler: upgrade.handler,
             protocol: Protocol::from_raw_socket(Pipe::default(), Role::Server, Some(config)),
             ping_interval,
@@ -295,8 +310,9 @@ mod tests {
     use super::*;
 
     fn upgrade(handler: Handler) -> Upgrade {
-        let locals = HashMap::from([("login".to_owned(), "alice".to_owned())]);
-        Upgrade { handler, path: "/chat".to_owned(), locals }
+        let mut locals = Locals::default();
+        locals.insert("login", "alice");
+        Upgrade { handler, path: "/chat".to_owned(), locals, state: None }
     }
 
     fn client() -> Protocol<Pipe> {
@@ -310,7 +326,10 @@ mod tests {
 
     fn handler() -> Handler {
         Arc::new(|ws: &mut WebSocket<'_>, event| match event {
-            Event::Open => ws.send(format!("hello {}", ws.locals()["login"])),
+            Event::Open => {
+                let login = ws.locals().get::<String>("login").cloned().unwrap_or_default();
+                ws.send(format!("hello {login}"));
+            }
             Event::Message(Message::Text(text)) if text == "all" => ws.broadcast("to everyone"),
             Event::Message(message) => ws.send(message),
             Event::Close => {}

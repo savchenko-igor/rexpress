@@ -18,10 +18,19 @@
       <li>server-side sessions in JSON files</li>
       <li>slowloris timeouts, graceful shutdown</li>
     </ul>
+    <p class="muted" id="greeting"></p>
     <div class="actions">
       <a class="btn" href="/login">Log in</a>
       <a class="btn secondary" href="/account">Account</a>
     </div>
   </main>
+
+  <script>
+    const user = document.cookie.split("; ").find((cookie) => cookie.startsWith("user="));
+    if (user) {
+      const name = decodeURIComponent(user.slice("user=".length));
+      document.getElementById("greeting").textContent = `Logged in as ${name}`;
+    }
+  </script>
 </body>
 </html>

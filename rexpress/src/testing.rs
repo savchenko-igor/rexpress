@@ -13,6 +13,7 @@ use crate::{
     http::{self, Body, Parse, RequestParser, Response},
     json,
     message::{self, method_shorthands, request_builder, response_accessors},
+    middleware::digest_auth,
     server::Pipeline,
 };
 
@@ -66,6 +67,7 @@ pub struct TestRequest<'a> {
     headers: Vec<(String, String)>,
     cookies: Vec<(String, String)>,
     body: Option<Vec<u8>>,
+    digest: Option<(String, String)>,
 }
 
 request_builder!(TestRequest<'_>);
@@ -80,7 +82,13 @@ impl<'a> TestRequest<'a> {
             headers: Vec::new(),
             cookies: Vec::new(),
             body: None,
+            digest: None,
         }
+    }
+
+    pub fn digest_auth(mut self, user: &str, password: &str) -> Self {
+        self.digest = Some((user.to_owned(), password.to_owned()));
+        self
     }
 
     pub fn field(self, name: &str, value: &str) -> Self {
@@ -109,7 +117,21 @@ impl<'a> TestRequest<'a> {
         self.default_header("Content-Type", &content_type).body(body)
     }
 
-    pub fn send(self) -> TestResponse {
+    pub fn send(mut self) -> TestResponse {
+        let response = self.exchange();
+        let Some((user, password)) = self.digest.take() else {
+            return response;
+        };
+        let challenge = response.header("www-authenticate").filter(|_| response.status() == 401);
+        let signed = challenge
+            .and_then(|challenge| digest_auth::authorization(challenge, &self.method, &self.target, &user, &password));
+        match signed {
+            Some(authorization) => self.header("Authorization", &authorization).exchange(),
+            None => response,
+        }
+    }
+
+    fn exchange(&self) -> TestResponse {
         let request_line = format!("{} {}", self.method, self.target);
         let raw = self.raw();
         let pipeline = &self.client.pipeline;

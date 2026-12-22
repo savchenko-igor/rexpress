@@ -9,13 +9,18 @@
 <body>
   <main class="card">
     <h1>WebSocket chat</h1>
-    <p class="status" id="status">Connecting...</p>
+    <p class="status" id="status">Enter a name to join</p>
     <ul class="log" id="log" aria-live="polite"></ul>
-    <form id="chat-form">
+    <form id="join-form">
       <label for="name">Name</label>
-      <input id="name" name="name" type="text" maxlength="24" value="Guest" required>
+      <input id="name" name="name" type="text" maxlength="24" value="Guest" required autofocus>
+      <div class="actions">
+        <button class="btn" type="submit">Join</button>
+      </div>
+    </form>
+    <form id="chat-form" hidden>
       <label for="text">Message</label>
-      <input id="text" name="text" type="text" maxlength="500" autocomplete="off" required autofocus>
+      <input id="text" name="text" type="text" maxlength="500" autocomplete="off" required>
       <div class="actions">
         <button class="btn" type="submit">Send</button>
       </div>
@@ -25,10 +30,9 @@
   <script>
     const status = document.getElementById("status");
     const log = document.getElementById("log");
-    const form = document.getElementById("chat-form");
-
-    const scheme = location.protocol === "https:" ? "wss" : "ws";
-    const socket = new WebSocket(`${scheme}://${location.host}/chat`);
+    const joinForm = document.getElementById("join-form");
+    const chatForm = document.getElementById("chat-form");
+    let socket = null;
 
     function append(className, name, text) {
       const item = document.createElement("li");
@@ -44,34 +48,53 @@
       log.scrollTop = log.scrollHeight;
     }
 
-    socket.addEventListener("open", () => {
-      status.textContent = "Connected";
-      status.classList.add("online");
-    });
+    function join(name) {
+      const scheme = location.protocol === "https:" ? "wss" : "ws";
+      socket = new WebSocket(`${scheme}://${location.host}/chat?name=${encodeURIComponent(name)}`);
+      status.textContent = "Connecting...";
+      joinForm.hidden = true;
 
-    socket.addEventListener("close", () => {
-      status.textContent = "Disconnected, reload the page to connect again";
-      status.classList.remove("online");
-    });
+      socket.addEventListener("open", () => {
+        status.textContent = `Connected as ${name}`;
+        status.classList.add("online");
+        chatForm.hidden = false;
+        chatForm.text.focus();
+      });
 
-    socket.addEventListener("message", (event) => {
-      const data = JSON.parse(event.data);
-      if (data.type === "chat") {
-        append("chat", data.name, data.text);
-      } else if (data.type === "online") {
-        status.textContent = `Connected, ${data.count} online`;
-      } else {
-        append("system", "", data.text);
+      socket.addEventListener("close", () => {
+        status.textContent = "Disconnected, join again";
+        status.classList.remove("online");
+        chatForm.hidden = true;
+        joinForm.hidden = false;
+      });
+
+      socket.addEventListener("message", (event) => {
+        const data = JSON.parse(event.data);
+        if (data.type === "chat") {
+          append("chat", data.name, data.text);
+        } else if (data.type === "online") {
+          status.textContent = `Connected as ${name}, ${data.count} online`;
+        } else {
+          append("system", "", data.text);
+        }
+      });
+    }
+
+    joinForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const name = joinForm.name.value.trim();
+      if (name) {
+        join(name);
       }
     });
 
-    form.addEventListener("submit", (event) => {
+    chatForm.addEventListener("submit", (event) => {
       event.preventDefault();
-      if (socket.readyState !== WebSocket.OPEN) {
+      if (socket?.readyState !== WebSocket.OPEN) {
         return;
       }
-      socket.send(JSON.stringify({ name: form.name.value, text: form.text.value }));
-      form.text.value = "";
+      socket.send(chatForm.text.value);
+      chatForm.text.value = "";
     });
   </script>
 </body>

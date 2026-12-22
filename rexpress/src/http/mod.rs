@@ -4,7 +4,7 @@ mod form;
 mod locals;
 mod multipart;
 mod parser;
-mod path;
+pub(crate) mod path;
 mod request;
 mod response;
 mod status;

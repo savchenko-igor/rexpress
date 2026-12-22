@@ -7,13 +7,12 @@ use std::path::PathBuf;
 
 use rexpress::{
     HttpServer, Request, Response,
-    middleware::{BasicAuth, basic_auth, logger},
+    middleware::{DigestAuth, digest_auth, logger},
 };
 
-pub use dav::webdav;
+pub use dav::{Drive, webdav};
 
 pub const PREFIX: &str = "/webdav";
-pub const MAX_FILE: usize = 100 * 1024 * 1024;
 
 const HOME: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -21,7 +20,10 @@ const HOME: &str = r#"<!DOCTYPE html>
 <body>
 <h1>A folder as a network drive</h1>
 <p>macOS Finder: Go → Connect to Server → <code>http://127.0.0.1:7887/webdav/</code></p>
-<p>Linux: <code>gio mount dav://127.0.0.1:7887/webdav/</code>, or the same address in Files → Other Locations</p>
+<p>Windows: Map network drive → <code>http://127.0.0.1:7887/webdav/</code>,
+or <code>net use * http://127.0.0.1:7887/webdav/</code></p>
+<p>Linux: <code>webdav://127.0.0.1:7887/webdav/</code> in Dolphin,
+or <code>gio mount dav://127.0.0.1:7887/webdav/</code>, or the same address in Files → Other Locations</p>
 <p>In a browser: <a href="/webdav/">/webdav/</a></p>
 </body>
 </html>
@@ -29,13 +31,13 @@ const HOME: &str = r#"<!DOCTYPE html>
 
 pub fn app(root: impl Into<PathBuf>, user: &str, password: &str) -> HttpServer {
     let mut server = HttpServer::new("127.0.0.1:7887");
-    server.set_max_body_size(MAX_FILE);
-    server.set_request_timeout(300);
+    let drive = webdav(PREFIX, root);
 
     server.use_middleware("/", logger());
     server.get("/", home);
-    server.use_middleware(PREFIX, basic_auth(BasicAuth::new("WebDAV").user(user, password)));
-    server.use_middleware(PREFIX, webdav(PREFIX, root));
+    server.use_middleware(PREFIX, digest_auth(DigestAuth::new("WebDAV").user(user, password)));
+    server.handle_requests(PREFIX, drive.uploads());
+    server.use_middleware(PREFIX, drive.requests());
 
     server
 }

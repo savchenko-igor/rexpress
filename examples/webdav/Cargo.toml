@@ -1,6 +1,6 @@
 [package]
 name = "webdav"
-description = "Example: a folder as a network drive over WebDAV, behind Basic authentication"
+description = "Example: a folder as a network drive over WebDAV, behind Digest authentication, with files of any size"
 version.workspace = true
 edition.workspace = true
 publish = false

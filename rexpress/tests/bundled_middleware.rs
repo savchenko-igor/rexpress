@@ -3,7 +3,8 @@ use std::{fs, panic, thread, time::Duration};
 use rexpress::{
     HttpServer,
     middleware::{
-        BasicAuth, Cors, basic_auth, content_security_policy, cors, hsts, logger, rate_limit, security_headers,
+        BasicAuth, Cors, DigestAuth, basic_auth, content_security_policy, cors, digest_auth, hsts, logger,
+        rate_limit, security_headers,
     },
     testing::{TestClient, TestResponse},
 };
@@ -238,6 +239,14 @@ fn mistakes_in_bundled_middleware_panic_at_startup() {
         panic_message(|| _ = basic_auth(BasicAuth::new("Files"))),
         r#"basic_auth: add a user or a check, such as BasicAuth::new("Files").user("ann", "secret")"#
     );
+    assert_eq!(
+        panic_message(|| _ = digest_auth(DigestAuth::new("Files"))),
+        r#"digest_auth: add a user, such as DigestAuth::new("Files").user("ann", "secret")"#
+    );
+    assert_eq!(
+        panic_message(|| _ = DigestAuth::new("Files").user_hash("bob", "secret")),
+        r#"digest_auth: the hash of bob is md5("bob:Files:password") in 32 hex digits"#
+    );
 }
 
 #[test]
@@ -255,6 +264,32 @@ fn basic_auth_asks_for_a_user_and_lets_the_right_one_in() {
         client.get("/files").header("Authorization", wrong).send().expect_status(401);
     }
     assert_eq!(client.get("/files").header("Authorization", "Basic YW5uOnNlY3JldA==").send().text(), "hi ann");
+    assert_eq!(client.get("/open").send().text(), "open");
+}
+
+#[test]
+fn digest_auth_asks_for_a_user_and_lets_the_right_one_in() {
+    let mut server = HttpServer::new("127.0.0.1:0");
+    let bob = "6b6b0713ee9010cb74fed2cd694bf47c";
+    let users = DigestAuth::new(r#"Files "home""#).user("ann", "secret").user_hash("bob", bob);
+    server.use_middleware("/files", digest_auth(users));
+    server.get("/files", |req, res| res.text(format!("hi {}", req.locals.get::<String>("user").unwrap())));
+    server.get("/open", |_req, res| res.text("open"));
+    let client = TestClient::new(server);
+
+    let asked = client.get("/files").send();
+    asked.expect_status(401);
+    assert_eq!(asked.text(), r#"{"error":"unauthorized"}"#);
+    let challenge = asked.header("www-authenticate").unwrap();
+    let (start, end) = (r#"Digest realm="Files \"home\"", nonce=""#, r#"", algorithm=MD5, qop="auth""#);
+    assert!(challenge.starts_with(start) && challenge.ends_with(end), "{challenge}");
+    assert_eq!(challenge.len(), start.len() + 64 + end.len());
+
+    assert_eq!(client.get("/files").digest_auth("ann", "secret").send().text(), "hi ann");
+    assert_eq!(client.get("/files").digest_auth("bob", "pw").send().text(), "hi bob");
+    client.get("/files").digest_auth("ann", "wrong").send().expect_status(401);
+    client.get("/files").digest_auth("eve", "secret").send().expect_status(401);
+    client.get("/files").header("Authorization", "Basic YW5uOnNlY3JldA==").send().expect_status(401);
     assert_eq!(client.get("/open").send().text(), "open");
 }
 

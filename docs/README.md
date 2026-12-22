@@ -21,7 +21,7 @@ JSON goes through [serde](https://serde.rs).
   [cookies](#cookies), [redirects](#redirects)
 - [Middleware](#middleware): code that runs before handlers, such as a login check,
   [middleware of one route](#middleware-of-one-route) and [bundled middleware](#bundled-middleware):
-  a request log, security headers, CORS, a rate limit and Basic authentication
+  a request log, security headers, CORS, a rate limit, Basic and Digest authentication
 - [Errors](#errors): `?`, `HttpError` and `on_error`
 - [WebSocket](#websocket)
 - [JSON](#json): structs in and out through serde
@@ -43,7 +43,8 @@ JSON goes through [serde](https://serde.rs).
 
 **Testing and measuring**
 - [Testing your app](#testing-your-app): requests without a port, like supertest
-- [Project layout](#project-layout), [Tests](#tests), [Benchmark](#benchmark)
+- [Project layout](#project-layout), [Tests](#tests), [Benchmark](#benchmark) and
+  [the comparison with Express](#compared-with-express)
 
 ## Highlights
 
@@ -77,7 +78,7 @@ JSON goes through [serde](https://serde.rs).
 | `app.set("view engine", "hbs")`, then `res.render("account", user)` | `server.set_views("views")`, then `res.render("account", &user)?`; see [Templates](#templates) |
 | `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
 | `app.get("/admin", requireLogin, adminPage)` | `server.route("/admin").with(require_login).get(admin_page)`; see [Middleware of one route](#middleware-of-one-route) |
-| `morgan`, `helmet`, `cors`, `express-rate-limit` and `express-basic-auth` from npm | `logger()`, `security_headers()`, `cors(Cors::new())`, `rate_limit(100, 60)` and `basic_auth(BasicAuth::new("Files"))` from `rexpress::middleware`; see [Bundled middleware](#bundled-middleware) |
+| `morgan`, `helmet`, `cors`, `express-rate-limit`, `express-basic-auth` and `http-auth` from npm | `logger()`, `security_headers()`, `cors(Cors::new())`, `rate_limit(100, 60)`, `basic_auth(BasicAuth::new("Files"))` and `digest_auth(DigestAuth::new("Files"))` from `rexpress::middleware`; see [Bundled middleware](#bundled-middleware) |
 | `app.use("/assets", express.static("public", { maxAge: "1d" }))` | `server.serve_static("/assets", "public").max_age(24 * 60 * 60)`; see [Static files](#static-files) |
 | `connect-history-api-fallback` for a single-page app | `server.serve_static("/", "dist").fallback("index.html")`; see [Single-page apps](#single-page-apps) |
 | `req.session` with `express-session` | `req.session()` after `server.enable_sessions(MemorySessionStore::new(), ttl_secs)` |
@@ -108,7 +109,7 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
   and `server.mount` puts under a prefix
 - Express-style middleware by path prefix or on one route, which passes values of any type to
   the handler in `req.locals`
-- Bundled middleware: a request log, security headers, CORS, a rate limit and Basic
+- Bundled middleware: a request log, security headers, CORS, a rate limit, and Basic and Digest
   authentication
 - App-wide state, such as a database pool, that every handler reads with `req.state::<T>()`
 - Handlers and middleware that return `rexpress::Result`, and `HttpError` for answers such as
@@ -161,14 +162,14 @@ server runs one worker (see [Workers and shutdown](#workers-and-shutdown)). On W
 |---|---|---|
 | `basic` | http://127.0.0.1:7878 | Pages, an account page from a template, login and logout with a cookie for the page's JavaScript and the client's address, JSON API, NDJSON streaming, static files, sessions stored as JSON files |
 | `react-ssr` | http://127.0.0.1:7879 | React rendered in V8 inside the server by its own view engine, hydration in the browser, sessions in memory |
-| `websocket-chat` | http://127.0.0.1:7881 | Chat in the browser over WebSocket, broadcast to every open tab, online counter |
+| `websocket-chat` | http://127.0.0.1:7881 | Chat in the browser over WebSocket: the name comes once in `/chat?name=Ann` and a middleware checks it; broadcast to every open tab, online counter |
 | `auth-middleware` | http://127.0.0.1:7880 | Middleware on the account routes that sends visitors who are not logged in to a login form, an account page, both from templates, name change over a JSON API, sessions in memory, and the bundled request log, security headers and 5 login tries a minute |
 | `http-proxy` | http://127.0.0.1:7882 | An HTTP gate: passes every request on to another server with the HTTP client and prints the exchange |
 | `todo-api` | http://127.0.0.1:7883 | A JSON API for a to-do list: a router in its own module mounted at `/todos`, structs through serde, CORS for a frontend on another port, and tests of every status it answers |
 | `handler-threads` | http://127.0.0.1:7884 | A JSON API on a stand-in database that takes 5 ms a query: handlers wait for it on 128 [handler threads](#handler-threads), and `/health` answers at once |
 | `spa` | http://127.0.0.1:7885 | A single-page app: pages drawn in the browser at their own addresses, `index.html` for any of them on reload, files that the browser keeps for an hour, and a JSON API |
 | `uploads` | http://127.0.0.1:7886 | A page that uploads files, kept in memory, with a larger body limit on one route |
-| `webdav` | http://127.0.0.1:7887/webdav/ | A folder as a network drive for Finder and Linux file managers: one middleware answers every WebDAV method, after the bundled Basic authentication |
+| `webdav` | http://127.0.0.1:7887/webdav/ | A folder as a network drive for Finder, Windows Explorer and Linux file managers, behind the bundled Digest authentication; files of any size go in as streams |
 | `stream-relay` | http://127.0.0.1:7888 | An endpoint that passes a body of any size on to a TCP service and streams the service's answer back, both at once, with a built-in service that counts the bytes |
 
 ```sh
@@ -199,10 +200,25 @@ cargo run -p react-ssr
 The first build of `react-ssr` downloads a prebuilt V8 library.
 
 `webdav` shares `examples/webdav/files` as user `ann` with password `secret`; it prints both at
-startup. In Finder choose Go → Connect to Server and enter `http://127.0.0.1:7887/webdav/`; on
-Linux run `gio mount dav://127.0.0.1:7887/webdav/`. A file can be up to 100 MiB, since the server
-holds a body in memory. Windows sends a Basic password only over HTTPS unless its registry says
-otherwise.
+startup. In Finder choose Go → Connect to Server and enter `http://127.0.0.1:7887/webdav/`; in
+Windows Explorer choose Map network drive with the same address, or run
+`net use * http://127.0.0.1:7887/webdav/`; on Linux open `webdav://127.0.0.1:7887/webdav/` in
+Dolphin, or run `gio mount dav://127.0.0.1:7887/webdav/` in GNOME, which needs gvfs's WebDAV backend.
+Windows takes Digest authentication over plain HTTP with no change in its registry, which Basic
+would need.
+
+A `PUT` goes into a temporary file next to its target as it arrives, through `handle_requests`,
+and takes the target's place once it is whole. So a file can be of any size, and a broken upload
+leaves the old file as it was. The other methods pass on with `next.run`, which reads their small
+XML bodies as usual:
+
+```sh
+curl --digest -u ann:secret -T big.iso http://127.0.0.1:7887/webdav/big.iso
+```
+
+In a release build 2 GiB went in at 1.9 GB/s and came back at 2.7 GB/s, while the server took
+4 MB of memory. Windows Explorer itself copies files only up to about 50 MB, unless
+`FileSizeLimitInBytes` in its registry says otherwise.
 
 `stream-relay` passes a body sent to `/relay` on to a TCP service as it arrives, and streams back
 what the service answers. Without `RELAY_TO` it starts its own service on port 7889, which counts
@@ -693,6 +709,7 @@ server.use_middleware("/admin", basic_auth(BasicAuth::new("Admin").user("ann", "
 | `app.use(rateLimit({ windowMs: 60_000, limit: 100 }))` | `server.use_middleware("/", rate_limit(100, 60))` |
 | `app.use(basicAuth({ users: { ann: "secret" }, challenge: true, realm: "Admin" }))` | `server.use_middleware("/", basic_auth(BasicAuth::new("Admin").user("ann", "secret")))` |
 | `app.use(basicAuth({ authorizer: (user, password) => check(user, password) }))` | `server.use_middleware("/", basic_auth(BasicAuth::new("Admin").check(check)))` |
+| `app.use(authConnect(auth.digest({ realm: "Files", file: "users.htdigest" })))` from `http-auth` | `server.use_middleware("/", digest_auth(DigestAuth::new("Files").user("ann", "secret")))`; see [Digest authentication](#digest-authentication) |
 
 They are ordinary middleware: each goes on a path prefix with `use_middleware`, or on one route
 with `with`, and they run in the order of the calls.
@@ -832,10 +849,52 @@ server.get("/admin", |req, res| res.text(format!("Hello, {}", req.locals.get::<S
   answer does not tell how much of a password was right. `.check(f)` asks your code about the
   users it does not list, for example a database with password hashes.
 - After a success the user name is in `req.locals`, `req.locals.get::<String>("user")`.
-- The password travels in every request, only encoded, so use HTTPS outside a local network.
+- The password travels in every request, only encoded, so use HTTPS outside a local network, or
+  [Digest authentication](#digest-authentication), which keeps the password off the network.
   Put `cors` before `basic_auth`: a browser's preflight comes without the password.
 - `BasicAuth::new("Admin")` without a user or a check panics at startup.
-- [examples/webdav](../examples/webdav/src/lib.rs) puts a shared folder behind `basic_auth`.
+
+#### Digest authentication
+
+`digest_auth(DigestAuth::new(realm))` asks for a user and a password as `basic_auth` does, but the
+password does not travel over the network: the client sends a hash of it, mixed with a number
+that the server gave it for this request. In Node this is the `http-auth` package:
+
+```rust
+server.use_middleware("/files", digest_auth(DigestAuth::new("Files").user("ann", "secret")));
+
+let users = DigestAuth::new("WebDAV").user_hash("ann", "8aa1ad1cc43b6fd137b23d8d1fabe8e8");
+server.use_middleware("/webdav", digest_auth(users));
+```
+
+| Express | rexpress |
+|---|---|
+| `app.use(authConnect(auth.digest({ realm: "Files", file: "users.htdigest" })))` | `server.use_middleware("/", digest_auth(DigestAuth::new("Files").user_hash("ann", hash)))`, one call for each line of the file |
+
+- A request without the `Authorization: Digest ...` header, or with a wrong user or password,
+  gets `401` with `WWW-Authenticate: Digest realm="Files", nonce="...", algorithm=MD5, qop="auth"`
+  and `{"error":"unauthorized"}`. A browser, Finder, Windows Explorer or `curl --digest` then
+  signs the request with the password and sends it again.
+- `.user(name, password)` keeps only the hash of the password. `.user_hash(name, hash)` takes the
+  hash itself, `md5("name:realm:password")` in hex as Apache's `htdigest` writes it, so the
+  password is not in the code or in the settings. The realm is part of the hash, so another
+  realm needs new hashes.
+- A signature counts once and only for its own method and path: a request sent again, or sent to
+  another path, gets `401`. The server signs its numbers with a key of its own and keeps nothing
+  for clients it has not let in. A number works for 5 minutes; after that, or after a restart of
+  the server, the `401` says `stale=true`, and the client signs again without asking for the
+  password.
+- The signature covers the method and the path, not the body, so under
+  [`handle_requests`](#streams) a wrong password gets `401` before the body is read. The hash is
+  MD5, which is what Windows, Finder, browsers and curl send.
+- Someone who sees the traffic can still try passwords against a signature, and sees the
+  bodies, so use HTTPS outside a local network.
+- After a success the user name is in `req.locals`, `req.locals.get::<String>("user")`.
+- In tests, `.digest_auth(user, password)` answers the `401` as a browser does:
+  `client.get("/files").digest_auth("ann", "secret").send()`.
+- `DigestAuth::new("Files")` without a user, or `.user_hash` with anything but 32 hex digits,
+  panics at startup.
+- [examples/webdav](../examples/webdav/src/lib.rs) puts a shared folder behind `digest_auth`.
 
 ## Errors
 
@@ -977,7 +1036,9 @@ server.register_websocket("/ws", |ws, event| {
 - The closure runs on the worker's event loop like an HTTP handler; a panic in it closes the
   connection with code `1011`.
 - [`examples/websocket-chat`](../examples/websocket-chat/src/lib.rs) is a complete chat with a
-  browser page.
+  browser page. The page opens `/chat?name=Ann`, a middleware checks the name and puts it into
+  `req.locals`, and the socket reads it with `ws.locals()`; without a name the socket does not
+  open and the browser gets `400`.
 
 ## JSON
 
@@ -1851,6 +1912,7 @@ fn login_me_logout() {
 | `.type("form").send({ name: "alice" })` | `.form([("name", "alice")])` |
 | `.send("raw text")` | `.body("raw text")` |
 | `.field(name, value)`, `.attach(name, file, file_name)` | `.field(name, value)`, `.attach(name, file_name, bytes)` |
+| `.auth("ann", "secret")` | `.header("Authorization", "Basic YW5uOnNlY3JldA==")`; `.digest_auth("ann", "secret")` answers the `401` of [`digest_auth`](#digest-authentication) as a browser does |
 | `.expect(200)` | `.send().expect_status(200)` |
 | `.expect("Content-Type", "application/json")` | `.expect_header("content-type", "application/json")` |
 | `res.status`, `res.headers`, `res.text`, `res.body` | `res.status()`, `res.header(name)`, `res.headers()`, `res.text()`, `res.json()`, `res.json_as::<Todo>()`, `res.body()` |
@@ -1891,8 +1953,8 @@ The tests of the examples:
 - [examples/auth-middleware/tests/login.rs](../examples/auth-middleware/tests/login.rs): the
   middleware that sends visitors to the login form, login through the form, the `next` parameter
   that never leads to another site, the name change over JSON, escaping and logout.
-- [examples/websocket-chat/tests/chat.rs](../examples/websocket-chat/tests/chat.rs): the page and the
-  answer to the WebSocket handshake.
+- [examples/websocket-chat/tests/chat.rs](../examples/websocket-chat/tests/chat.rs): the page, the
+  WebSocket handshake with a name, and `400` without a name or with a long one.
 - [examples/todo-api/tests/todos.rs](../examples/todo-api/tests/todos.rs): every status of a JSON API,
   with structs sent by `.json(&value)` and read by `json_as::<T>()`.
 - [examples/http-proxy/tests/proxy.rs](../examples/http-proxy/tests/proxy.rs): requests through the
@@ -1905,7 +1967,8 @@ The tests of the examples:
   `.field()` and `.attach()`, the list and the downloads, and the larger limit of the upload
   route.
 - [examples/webdav/tests/webdav.rs](../examples/webdav/tests/webdav.rs): every WebDAV method on a
-  folder in the temp directory, the answers of `PROPFIND` in XML, and the locks.
+  folder in the temp directory, signed with `.digest_auth()`, the answers of `PROPFIND` in XML,
+  the locks, and a file over the body limit that goes in through `PUT`.
 - [examples/react-ssr/tests/ssr.rs](../examples/react-ssr/tests/ssr.rs): the page that React renders
   in V8, and the visit counter. On recent Intel and AMD CPUs, V8 runs only in the thread that set
   it up and in threads started from it afterwards. The test harness starts its threads earlier,
@@ -1943,7 +2006,7 @@ examples/http-proxy/       HTTP gate in front of another server, with the HTTP c
 examples/handler-threads/  handlers that wait on a slow database, on handler threads
 examples/spa/              single-page app with routes in the browser, cached files, JSON API
 examples/uploads/          a form that uploads files, kept in memory
-examples/webdav/           a folder as a network drive over WebDAV, behind Basic authentication
+examples/webdav/           a folder as a network drive over WebDAV, behind Digest authentication
 examples/stream-relay/     a body of any size passed on to a TCP service and back, as streams
 ```
 
@@ -1990,6 +2053,57 @@ no keep-alive     100       181715    5503.1091 ms    0.5452 ms    7.9388 ms   3
 `average`, `p99` and `slowest` are response times. With keep-alive, connections are reused and the
 server answers about a million requests per second. The last run opens a new connection for every
 request, so each request also pays for a TCP handshake.
+
+### Compared with Express
+
+I compared the `basic` example with the same app written in Express: the same pages, JSON API,
+sessions in files, static files, template and timeouts, and one worker per core. The two servers
+ran one after the other on the machine above, and oha sent each of them one million
+`GET /api/status` requests over 100 keep-alive connections.
+
+| Server | Cores | Requests per second | Time for 1,000,000 requests | Failed | Memory at start | Peak memory |
+|---|---|---|---|---|---|---|
+| rexpress, 1 worker | 1 | 285,769 | 3.50 s | 0 | 3.0 MiB | 3.2 MiB |
+| Express, 1 process | 1 | 128,458 | 7.78 s | 0 | 79 MiB | 103 MiB |
+| rexpress, 8 workers | 8 | 1,570,528 | 0.64 s | 0 | 3.1 MiB | 3.5 MiB |
+| Express, `cluster` with 8 workers | 8 | 712,372 | 1.40 s | 0 | 280 MiB | 403 MiB |
+
+rexpress answers 2.2 times as many requests as Express, on one core and on eight. Express takes
+about 30 times as much memory in one process and more than 100 times as much with `cluster`.
+None of the 12 million requests failed: every answer was `200 OK`.
+
+- Versions: rexpress 0.6.5 built in release mode; Express 5.3.0 with express-session 1.19.0 and
+  session-file-store 1.5.0 on Node.js 26.15.0 LTS with `NODE_ENV=production`; oha 1.17.0;
+  Linux 7.3.
+- The server ran on one performance core, CPU 0, or on all 8, CPUs 0-7. oha ran on the 12
+  efficient cores, CPUs 8-19: on 6 of them, as in the run above, oha itself is the limit at about
+  a million requests per second, and the 8 cores of rexpress stay half idle.
+- Each run started the server, warmed it up with 3 seconds of the same load and then sent the
+  million requests. The table gives the median of three rounds; the processor cooled down before
+  every run.
+- Memory is the resident memory (RSS) of the server process. Express with `cluster` runs 9
+  processes that share part of their memory, so its row adds up their PSS, where a page shared by
+  several processes counts once. Their RSS add up to 695 MiB at start and 826 MiB at the peak.
+- The Express app turns off `ETag` and `X-Powered-By`, so both servers do the same work for
+  `/api/status` and send about the same headers. Sessions run only on the routes that use them,
+  as in rexpress, where a handler loads its session when it asks for one. The app is not in this
+  repository; its status route and the start of the cluster are:
+
+```js
+const app = express();
+app.disable("x-powered-by");
+app.set("etag", false);
+app.get("/api/status", (req, res) => {
+  res.json({ status: "ok", server: "express", version: VERSION, worker: WORKER });
+});
+
+const WORKERS = os.availableParallelism();
+if (WORKERS > 1 && cluster.isPrimary) {
+  for (let i = 0; i < WORKERS; i++) cluster.fork();
+} else {
+  app.listen(7879, "127.0.0.1");
+}
+```
 
 ## License
 

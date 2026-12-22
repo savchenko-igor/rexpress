@@ -250,12 +250,16 @@ unsafe extern "C" {
     fn getentropy(buf: *mut c_void, buflen: usize) -> c_int;
 }
 
-fn generate_id() -> String {
-    let mut bytes = [0u8; 16];
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
     if unsafe { getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
         panic!("getentropy failed: {}", io::Error::last_os_error());
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    bytes
+}
+
+fn generate_id() -> String {
+    random_bytes::<16>().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn is_valid_id(id: &str) -> bool {

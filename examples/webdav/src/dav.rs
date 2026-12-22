@@ -1,6 +1,11 @@
 use std::{
-    fs, io, mem,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use rexpress::{HttpError, Next, Request, Response, html_escape};
@@ -9,18 +14,40 @@ use crate::{locks, locks::Locks, props};
 
 const METHODS: &str = "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, PROPFIND, PROPPATCH, LOCK, UNLOCK";
 
-pub fn webdav(
-    prefix: &str,
-    root: impl Into<PathBuf>,
-) -> impl Fn(&mut Request, &mut Response, Next<'_>) -> rexpress::Result + Send + Sync + 'static {
-    let dav = Dav { prefix: prefix.trim_end_matches('/').to_owned(), root: root.into(), locks: Locks::default() };
-    move |req, res, _next| dav.handle(req, res)
+pub struct Drive(Arc<Dav>);
+
+pub fn webdav(prefix: &str, root: impl Into<PathBuf>) -> Drive {
+    let prefix = prefix.trim_end_matches('/').to_owned();
+    Drive(Arc::new(Dav { prefix, root: root.into(), locks: Locks::default(), uploads: AtomicU64::new(0) }))
+}
+
+impl Drive {
+    pub fn uploads(
+        &self,
+    ) -> impl Fn(&mut Request, &mut Response, Next<'_>) -> rexpress::Result + Send + Sync + 'static {
+        let dav = Arc::clone(&self.0);
+        move |req, res, next| {
+            if req.method == "PUT" {
+                return dav.handle(req, res);
+            }
+            next.run(req, res);
+            Ok(())
+        }
+    }
+
+    pub fn requests(
+        &self,
+    ) -> impl Fn(&mut Request, &mut Response, Next<'_>) -> rexpress::Result + Send + Sync + 'static {
+        let dav = Arc::clone(&self.0);
+        move |req, res, _next| dav.handle(req, res)
+    }
 }
 
 pub(crate) struct Dav {
     pub(crate) prefix: String,
     root: PathBuf,
     pub(crate) locks: Locks,
+    uploads: AtomicU64,
 }
 
 pub(crate) struct Target {
@@ -126,7 +153,14 @@ impl Dav {
         parent_exists(target)?;
         self.locks.check(req, &target.rel, false)?;
         let created = !target.path.exists();
-        fs::write(&target.path, mem::take(&mut req.body)).map_err(fail)?;
+        let part = target.path.with_file_name(format!(".upload-{}", self.uploads.fetch_add(1, Ordering::Relaxed)));
+        let saved = File::create(&part)
+            .and_then(|mut file| io::copy(&mut req.body_reader(), &mut file))
+            .and_then(|_| fs::rename(&part, &target.path));
+        if let Err(error) = saved {
+            _ = fs::remove_file(&part);
+            return Err(fail(error));
+        }
         res.status(if created { 201 } else { 204 });
         Ok(())
     }
@@ -204,6 +238,8 @@ pub(crate) fn fail(error: io::Error) -> HttpError {
         io::ErrorKind::NotFound => HttpError::not_found("not found"),
         io::ErrorKind::PermissionDenied => HttpError::forbidden("forbidden"),
         io::ErrorKind::StorageFull => HttpError::new(507, "the disk is full"),
+        io::ErrorKind::TimedOut => HttpError::new(408, "the upload paused for too long"),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData => HttpError::bad_request("the upload broke off"),
         _ => error.into(),
     }
 }

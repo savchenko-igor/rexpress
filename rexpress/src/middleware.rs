@@ -1,5 +1,6 @@
 mod basic_auth;
 mod cors;
+pub(crate) mod digest_auth;
 mod headers;
 mod logger;
 mod rate_limit;
@@ -13,6 +14,7 @@ use crate::{
 
 pub use basic_auth::{BasicAuth, basic_auth};
 pub use cors::{Cors, cors};
+pub use digest_auth::{DigestAuth, digest_auth};
 pub use headers::{content_security_policy, hsts, security_headers};
 pub use logger::logger;
 pub use rate_limit::rate_limit;

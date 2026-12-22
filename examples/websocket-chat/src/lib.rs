@@ -7,8 +7,8 @@ use std::{
 };
 
 use rexpress::{
-    HttpServer,
-    json::{self, Value},
+    HttpError, HttpServer,
+    json::Value,
     websocket::{Event, Message},
 };
 
@@ -24,36 +24,46 @@ pub fn app() -> HttpServer {
 
     server.get("/", |_req, res| res.html(PAGE));
 
+    server.use_middleware("/chat", |req, res, next| {
+        let Some(name) = req.query_param("name").and_then(|name| fits(&name, MAX_NAME_LEN)) else {
+            return Err(HttpError::bad_request(format!(
+                "give a name of 1 to {MAX_NAME_LEN} characters: /chat?name=Ann"
+            )));
+        };
+        req.locals.insert("name", name);
+        next.run(req, res);
+        Ok(())
+    });
+
     let online = Arc::new(AtomicUsize::new(0));
-    server.register_websocket("/chat", move |ws, event| match event {
-        Event::Open => {
-            let count = online.fetch_add(1, Ordering::Relaxed) + 1;
-            ws.send(system(&format!("Welcome, you are guest #{}", ws.id())));
-            ws.broadcast(presence(count));
-        }
-        Event::Message(Message::Text(text)) => match parse_chat(&text) {
-            Some((name, text)) => ws.broadcast(chat(&name, &text)),
-            None => ws.send(system(&format!(
-                "Send JSON like {{\"name\":\"Ann\",\"text\":\"Hi\"}}, name up to {MAX_NAME_LEN} and text up to {MAX_TEXT_LEN} characters"
-            ))),
-        },
-        Event::Message(Message::Binary(_)) => ws.send(system("Binary messages are not supported")),
-        Event::Close => {
-            let count = online.fetch_sub(1, Ordering::Relaxed) - 1;
-            ws.broadcast(presence(count));
+    server.register_websocket("/chat", move |ws, event| {
+        let name = ws.locals().get::<String>("name").cloned().unwrap_or_default();
+        match event {
+            Event::Open => {
+                let count = online.fetch_add(1, Ordering::Relaxed) + 1;
+                ws.send(system(&format!("Welcome, {name}")));
+                ws.broadcast(system(&format!("{name} joined")));
+                ws.broadcast(presence(count));
+            }
+            Event::Message(Message::Text(text)) => match fits(&text, MAX_TEXT_LEN) {
+                Some(text) => ws.broadcast(chat(&name, &text)),
+                None => ws.send(system(&format!("Send text of 1 to {MAX_TEXT_LEN} characters"))),
+            },
+            Event::Message(Message::Binary(_)) => ws.send(system("Binary messages are not supported")),
+            Event::Close => {
+                let count = online.fetch_sub(1, Ordering::Relaxed) - 1;
+                ws.broadcast(system(&format!("{name} left")));
+                ws.broadcast(presence(count));
+            }
         }
     });
 
     server
 }
 
-fn parse_chat(text: &str) -> Option<(String, String)> {
-    let message = json::parse(text).ok()?;
-    let field = |key: &str, max: usize| {
-        let value = message.get(key)?.as_str()?.trim();
-        (!value.is_empty() && value.chars().count() <= max).then(|| value.to_owned())
-    };
-    Some((field("name", MAX_NAME_LEN)?, field("text", MAX_TEXT_LEN)?))
+fn fits(text: &str, max: usize) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty() && text.chars().count() <= max).then(|| text.to_owned())
 }
 
 fn chat(name: &str, text: &str) -> String {
@@ -79,15 +89,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_messages_are_validated() {
-        assert_eq!(
-            parse_chat(r#"{"name":" Ann ","text":"Hi there"}"#),
-            Some(("Ann".to_owned(), "Hi there".to_owned()))
-        );
-        assert_eq!(parse_chat(r#"{"name":"Ann","text":"   "}"#), None);
-        assert_eq!(parse_chat(&format!(r#"{{"name":"{}","text":"x"}}"#, "n".repeat(25))), None);
-        assert_eq!(parse_chat(r#"{"name":"Ann"}"#), None);
-        assert_eq!(parse_chat("not json"), None);
+    fn names_and_messages_are_trimmed_and_limited() {
+        assert_eq!(fits(" Ann ", MAX_NAME_LEN), Some("Ann".to_owned()));
+        assert_eq!(fits("   ", MAX_NAME_LEN), None);
+        assert_eq!(fits(&"n".repeat(25), MAX_NAME_LEN), None);
+        assert_eq!(fits(&"ж".repeat(24), MAX_NAME_LEN), Some("ж".repeat(24)));
+        assert_eq!(fits("Hi there", MAX_TEXT_LEN), Some("Hi there".to_owned()));
     }
 
     #[test]

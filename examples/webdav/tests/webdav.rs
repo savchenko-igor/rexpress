@@ -3,8 +3,6 @@ use std::{env, fs, path::PathBuf, process};
 use rexpress::testing::{TestClient, TestRequest};
 use webdav::app;
 
-const ANN: &str = "Basic YW5uOnNlY3JldA==";
-
 const LOCK: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype>
 <D:owner><D:href>http://www.apple.com/webdav_fs/</D:href></D:owner></D:lockinfo>"#;
@@ -23,7 +21,7 @@ impl Drive {
     }
 
     fn send(&self, method: &str, path: &str) -> TestRequest<'_> {
-        self.client.request(method, path).header("Authorization", ANN)
+        self.client.request(method, path).digest_auth("ann", "secret")
     }
 
     fn file(&self, rel: &str) -> Option<String> {
@@ -38,16 +36,29 @@ impl Drop for Drive {
 }
 
 #[test]
+fn a_file_far_over_the_body_limit_goes_in_through_put_and_xml_over_it_does_not() {
+    let drive = Drive::new("big");
+    let big: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+
+    drive.send("PUT", "/webdav/big.bin").body(big.clone()).send().expect_status(201);
+    assert!(fs::read(drive.root.join("big.bin")).unwrap() == big);
+    drive.send("PUT", "/webdav/big.bin").body("small").send().expect_status(204);
+    assert_eq!(drive.file("big.bin").as_deref(), Some("small"));
+    drive.send("PROPFIND", "/webdav/").body(big).send().expect_status(413);
+    let names: Vec<_> = fs::read_dir(&drive.root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(names, ["big.bin"]);
+}
+
+#[test]
 fn the_drive_asks_for_the_user_and_the_home_page_does_not() {
     let drive = Drive::new("auth");
 
     drive.client.get("/").send().expect_status(200);
-    drive
-        .client
-        .request("PROPFIND", "/webdav/")
-        .send()
-        .expect_status(401)
-        .expect_header("www-authenticate", r#"Basic realm="WebDAV", charset="UTF-8""#);
+    let asked = drive.client.request("PROPFIND", "/webdav/").send();
+    asked.expect_status(401);
+    let challenge = asked.header("www-authenticate").unwrap();
+    assert!(challenge.starts_with(r#"Digest realm="WebDAV", nonce=""#) && challenge.ends_with(r#"qop="auth""#));
+    drive.client.request("PROPFIND", "/webdav/").digest_auth("ann", "wrong").send().expect_status(401);
     drive
         .send("OPTIONS", "/webdav/")
         .send()

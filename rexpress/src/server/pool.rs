@@ -40,7 +40,7 @@ impl HandlerPool {
         let pool = Arc::new(Self {
             queue: Mutex::default(),
             job_ready: Condvar::new(),
-            done: shared.wakers.iter().map(|_| Mutex::default()).collect(),
+            done: shared.delivery.wakers.iter().map(|_| Mutex::default()).collect(),
         });
         for i in 0..threads {
             let (pool, shared) = (Arc::clone(&pool), Arc::clone(&shared));
@@ -106,7 +106,7 @@ impl HandlerPool {
             done.push(Done { token, response });
             drop(done);
             if wake {
-                let _ = shared.wakers[worker].wake();
+                let _ = shared.delivery.wakers[worker].wake();
             }
         }
     }

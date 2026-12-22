@@ -11,6 +11,7 @@ use std::{
 };
 
 use mio::{Events, Interest, Poll, Token, net::TcpListener};
+use tungstenite::protocol::frame::coding::CloseCode;
 
 use super::{
     BUSY_RESPONSE, FIRST_CONNECTION_TOKEN, Flow, LISTENER, MAX_WEBSOCKET_BACKLOG, MIN_READ_BUFFER, SERVER_NAME,
@@ -19,6 +20,7 @@ use super::{
     max_read_buffer,
     pool::{Done, HandlerPool, Job},
     signal,
+    sockets::Outgoing,
     stream::{self, Lent, Outcome, Returned},
 };
 use crate::{
@@ -33,6 +35,7 @@ pub(super) struct Worker {
     poll: Poll,
     listener: Option<TcpListener>,
     connections: HashMap<Token, Connection>,
+    sockets: RefCell<HashMap<u64, Token>>,
     next_token: usize,
     timers: BinaryHeap<Reverse<(Instant, Token)>>,
     shutdown_deadline: Option<Instant>,
@@ -54,6 +57,7 @@ impl Worker {
             poll,
             listener: Some(listener),
             connections: HashMap::new(),
+            sockets: RefCell::default(),
             next_token: FIRST_CONNECTION_TOKEN,
             timers: BinaryHeap::new(),
             shutdown_deadline: None,
@@ -87,6 +91,9 @@ impl Worker {
                 }
                 if Instant::now() >= deadline {
                     self.log(&format!("shutdown timeout, dropping {} connection(s)", self.connections.len()));
+                    for conn in mem::take(&mut self.connections).into_values() {
+                        self.finish(conn);
+                    }
                     return;
                 }
             }
@@ -117,7 +124,7 @@ impl Worker {
 
             self.deliver_answers();
             self.take_back();
-            self.deliver_broadcasts();
+            self.deliver_outbox();
             self.run_timers();
 
             if Instant::now() >= next_session_cleanup {
@@ -135,7 +142,7 @@ impl Worker {
     fn begin_shutdown(&mut self) {
         self.log(&format!("shutdown: stop accepting, finishing {} connection(s)", self.connections.len()));
 
-        for waker in &self.shared.wakers {
+        for waker in &self.shared.delivery.wakers {
             let _ = waker.wake();
         }
 
@@ -332,6 +339,8 @@ impl Worker {
 
     fn finish(&self, mut conn: Connection) {
         if let Some(socket) = conn.websocket.as_mut() {
+            self.shared.delivery.unregister(socket.id());
+            self.sockets.borrow_mut().remove(&socket.id());
             let shared = &self.shared;
             socket.finish(&|path, message| shared.broadcast(path, message));
         }
@@ -341,6 +350,8 @@ impl Worker {
     fn open_websocket(&self, conn: &mut Connection, upgrade: Upgrade) -> Flow {
         let shared = &self.shared;
         let id = shared.next_socket_id.fetch_add(1, Ordering::Relaxed);
+        shared.delivery.register(id, self.id);
+        self.sockets.borrow_mut().insert(id, conn.token);
         let broadcast = |path: &str, message: &_| shared.broadcast(path, message);
         let mut socket = Box::new(Socket::open(id, upgrade, WEBSOCKET_PING_INTERVAL, &broadcast));
         socket.receive(&mem::take(&mut conn.read_buf), &broadcast);
@@ -377,8 +388,8 @@ impl Worker {
         }
     }
 
-    fn deliver_broadcasts(&mut self) {
-        let Some(outbox) = self.shared.outboxes.get(self.id) else {
+    fn deliver_outbox(&mut self) {
+        let Some(outbox) = self.shared.delivery.outboxes.get(self.id) else {
             return;
         };
         let pending = mem::take(&mut *outbox.lock().unwrap_or_else(PoisonError::into_inner));
@@ -387,23 +398,53 @@ impl Worker {
         }
 
         let mut touched = Vec::new();
-        for (token, conn) in &mut self.connections {
-            let Some(socket) = conn.websocket.as_mut() else {
-                continue;
-            };
-            let matched: Vec<_> = pending.iter().filter(|item| item.path == socket.path()).collect();
-            if matched.is_empty() {
-                continue;
+        let sockets = self.sockets.borrow();
+        for outgoing in pending {
+            match outgoing {
+                Outgoing::Broadcast { path, message } => {
+                    for (token, conn) in &mut self.connections {
+                        if let Some(socket) = conn.websocket.as_mut().filter(|socket| socket.path() == path) {
+                            socket.send(message.clone());
+                            touched.push(*token);
+                        }
+                    }
+                }
+                Outgoing::Send { id, message } => {
+                    if let Some((token, socket)) = Self::socket(&sockets, &mut self.connections, id) {
+                        socket.send(message);
+                        touched.push(token);
+                    }
+                }
+                Outgoing::Close { id } => {
+                    if let Some((token, socket)) = Self::socket(&sockets, &mut self.connections, id) {
+                        socket.close(CloseCode::Normal);
+                        touched.push(token);
+                    }
+                }
             }
-            for item in matched {
-                socket.send(item.message.clone());
-            }
-            conn.out.push(socket.take_output());
-            touched.push(*token);
         }
+        drop(sockets);
+
+        touched.sort_unstable();
+        touched.dedup();
         for token in touched {
+            if let Some(conn) = self.connections.get_mut(&token)
+                && let Some(socket) = conn.websocket.as_mut()
+            {
+                conn.out.push(socket.take_output());
+            }
             self.handle_connection(token);
         }
+    }
+
+    fn socket<'a>(
+        sockets: &HashMap<u64, Token>,
+        connections: &'a mut HashMap<Token, Connection>,
+        id: u64,
+    ) -> Option<(Token, &'a mut Socket)> {
+        let token = *sockets.get(&id)?;
+        let socket = connections.get_mut(&token)?.websocket.as_deref_mut()?;
+        Some((token, socket))
     }
 
     fn drive(&mut self, conn: &mut Connection) -> Flow {

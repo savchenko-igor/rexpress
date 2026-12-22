@@ -618,7 +618,7 @@ impl Shared {
         list.push(returned);
         drop(list);
         if wake {
-            let _ = self.wakers[worker].wake();
+            let _ = self.delivery.wakers[worker].wake();
         }
     }
 }

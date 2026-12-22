@@ -87,6 +87,7 @@ JSON goes through [serde](https://serde.rs).
 | `res.redirect(301, "/new")` | `res.redirect_with(301, "/new")` |
 | `res.locals.user = user` in a middleware | `req.locals.insert("user", user)`, then `req.locals.get::<User>("user")`; see [Middleware](#middleware) |
 | a database pool shared by the handlers, or `app.locals` | `server.set_state(pool)`, then `req.state::<Pool>()`; see [Shared state](#shared-state) |
+| a `Map` of `ws` clients by id, then `client.send(text)` from anywhere | `let sockets = server.sockets();`, then `sockets.send(id, text)` from any thread; see [WebSocket](#websocket) |
 | `req.ip` with `app.set("trust proxy", "loopback")` | `req.ip()` with `server.set_trusted_proxies(["127.0.0.1"])`; see [Behind a proxy](#behind-a-proxy) |
 | `cluster` module, one process per core | `server.set_workers(HttpServer::available_cores())`, one thread per core |
 | `app.listen(8080)` | `HttpServer::new("0.0.0.0:8080")`, then `server.handle_incoming_connections()` |
@@ -124,7 +125,8 @@ response. Handlers that wait on a database run on [handler threads](#handler-thr
   right after its head, reads the body as it arrives and sends its answer as it writes it
 - An HTTP client for calls to other services, with keep-alive connections, timeouts and
   redirects
-- WebSocket on the same port, with broadcast to every connected client across all workers
+- WebSocket on the same port, with broadcast to every connected client across all workers, and
+  messages to one connection by its id from any thread
 - Server-side sessions in memory or in your own storage
 - Cookies with Express's options: `res.cookie("user", &name).max_age(30 * 60).http_only()`
 - The client's address, `req.ip()`, also behind nginx and other proxies
@@ -1040,6 +1042,57 @@ server.register_websocket("/ws", |ws, event| {
   `req.locals`, and the socket reads it with `ws.locals()`; without a name the socket does not
   open and the browser gets `400`.
 
+`ws.send` reaches only the connection whose closure runs. To send to a connection at any moment,
+from another socket, an HTTP handler or a thread of the app, keep its `ws.id()` and pass it to
+the handle that `server.sockets()` returns. Here a user logged in by the middleware above writes
+`ann hello`, and the message goes to Ann:
+
+```rust
+use std::{collections::HashMap, sync::{Arc, Mutex}};
+use rexpress::websocket::{Event, Message};
+
+let sockets = server.sockets();
+let logins: Arc<Mutex<HashMap<String, u64>>> = Arc::default();
+
+server.register_websocket("/ws", move |ws, event| {
+    let login = ws.locals().get::<String>("login").cloned().unwrap_or_default();
+    match event {
+        Event::Open => {
+            logins.lock().unwrap().insert(login, ws.id());
+        }
+        Event::Message(Message::Text(text)) => {
+            let Some((to, text)) = text.split_once(' ') else { return };
+            let id = logins.lock().unwrap().get(to).copied();
+            if !id.is_some_and(|id| sockets.send(id, format!("{login}: {text}"))) {
+                ws.send(format!("{to} is not here"));
+            }
+        }
+        Event::Message(Message::Binary(_)) => {}
+        Event::Close => {
+            let mut logins = logins.lock().unwrap();
+            if logins.get(&login) == Some(&ws.id()) {
+                logins.remove(&login);
+            }
+        }
+    }
+});
+```
+
+- `server.sockets()` gives a handle that can be cloned and moved to any thread.
+- `sockets.send(id, message)` and `sockets.close(id)` return whether the connection was open.
+  `send` takes the same types as `ws.send`.
+- The message is queued to the worker that owns the connection and written on its next turn;
+  the call does not wait for it.
+- Messages through the handle and `ws.broadcast` keep their order; `ws.send` goes at once.
+- `close` sends the close code `1000`, and the closure gets `Event::Close` once.
+- Before the start, after the stop and under the test client both return `false`.
+- The app keeps its own map from users to ids; rexpress knows only the ids. On `Close` remove an
+  entry only if the id is still this socket's, as the example does, because the same user may
+  already have connected again.
+- To reach the handle from handlers registered elsewhere, put it into
+  [shared state](#shared-state): `server.set_state(server.sockets())`, then
+  `req.state::<Sockets>()`.
+
 ## JSON
 
 Requests and answers are structs, read and written by [serde](https://serde.rs) with the `serde`
@@ -1945,6 +1998,7 @@ fn login_me_logout() {
 - Requests come from `127.0.0.1`, and that is what `req.ip()` gives.
 - Not covered: a WebSocket conversation (only the answer to the handshake), timeouts and
   keep-alive.
+- `server.sockets()` sends nothing here: `send` and `close` return `false`.
 
 The tests of the examples:
 

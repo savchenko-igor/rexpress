@@ -19,7 +19,7 @@ pub use middleware::Next;
 pub use server::{BodyReader, BodyWriter, HttpServer, Route, Router, StaticFiles};
 pub use session::{MemorySessionStore, Session, SessionHandle, SessionStore, SessionValues, StoreError};
 pub use views::{ViewData, ViewEngine};
-pub use websocket::WebSocket;
+pub use websocket::{Sockets, WebSocket};
 
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -6,6 +6,7 @@ mod proxies;
 mod router;
 mod routes;
 mod signal;
+mod sockets;
 mod static_files;
 mod stream;
 mod worker;
@@ -18,7 +19,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     path::Path,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize},
     },
     thread,
@@ -38,6 +39,8 @@ use crate::{
 use pool::HandlerPool;
 use proxies::TrustedProxies;
 use routes::{Endpoint, Routes};
+use sockets::Delivery;
+pub use sockets::Sockets;
 use static_files::{Mount, Mounts};
 pub use static_files::StaticFiles;
 pub(crate) use stream::Link;
@@ -116,27 +119,15 @@ struct Shared {
     views: Option<Arc<dyn ViewEngine>>,
     active_connections: Arc<AtomicUsize>,
     next_socket_id: AtomicU64,
-    outboxes: Vec<Mutex<Vec<Outgoing>>>,
+    delivery: Arc<Delivery>,
     returns: Vec<Mutex<Vec<stream::Returned>>>,
-    wakers: Vec<Waker>,
     worker_start: Option<WorkerHook>,
     on_error: Box<ErrorHandler>,
 }
 
-struct Outgoing {
-    path: String,
-    message: websocket::Message,
-}
-
 impl Shared {
     fn broadcast(&self, path: &str, message: &websocket::Message) {
-        for (outbox, waker) in self.outboxes.iter().zip(&self.wakers) {
-            outbox
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(Outgoing { path: path.to_owned(), message: message.clone() });
-            let _ = waker.wake();
-        }
+        self.delivery.broadcast(path, message);
     }
 }
 
@@ -155,6 +146,7 @@ pub struct HttpServer {
     views: Option<Arc<dyn ViewEngine>>,
     worker_start: Option<WorkerHook>,
     on_error: Box<ErrorHandler>,
+    sockets: Sockets,
 }
 
 impl HttpServer {
@@ -178,7 +170,12 @@ impl HttpServer {
             views: None,
             worker_start: None,
             on_error: Box::new(default_error_handler),
+            sockets: Sockets::new(),
         }
+    }
+
+    pub fn sockets(&self) -> Sockets {
+        self.sockets.clone()
     }
 
     pub fn available_cores() -> usize {
@@ -305,6 +302,9 @@ impl HttpServer {
     }
 
     fn into_shared(self, wakers: Vec<Waker>) -> Shared {
+        let returns = wakers.iter().map(|_| Mutex::default()).collect();
+        let delivery = Arc::new(Delivery::new(wakers));
+        self.sockets.start(Arc::clone(&delivery));
         Shared {
             config: self.config,
             routes: self.routes,
@@ -317,9 +317,8 @@ impl HttpServer {
             views: self.views,
             active_connections: Arc::new(AtomicUsize::new(0)),
             next_socket_id: AtomicU64::new(1),
-            outboxes: wakers.iter().map(|_| Mutex::default()).collect(),
-            returns: wakers.iter().map(|_| Mutex::default()).collect(),
-            wakers,
+            delivery,
+            returns,
             worker_start: self.worker_start,
             on_error: self.on_error,
         }
@@ -390,6 +389,7 @@ impl HttpServer {
         if let Some(pool) = pool {
             pool.close();
         }
+        shared.delivery.unregister_all();
         eprintln!("all workers stopped, bye");
     }
 }

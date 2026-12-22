@@ -16,6 +16,7 @@ use tungstenite::{
 };
 
 use crate::http::{AppState, Locals, Request, Response, Version};
+pub use crate::server::Sockets;
 
 const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
@@ -217,6 +218,10 @@ impl Socket {
         };
         socket.emit(Event::Open, broadcast);
         socket
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn path(&self) -> &str {
